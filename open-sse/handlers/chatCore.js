@@ -426,7 +426,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Kiro requests take ~28s so 2 slots/account caps throughput at ~4 req/min
   // per account — nowhere near enough for an IDE that fans out parallel.
   const PROVIDER_CONCURRENCY_DEFAULTS = {
-    antigravity: 2, kiro: 4, claude: 5, codex: 3,
+    // antigravity: 0 = no kRouter-side cap. AI Ultra accounts have high limits and
+    // Gemini 4 streams run 15-30s, so a small cap made parallel agents fail with
+    // "Account busy". Google 429/503s are handled by the model lock + fallback path.
+    // Set providerSpecificData.maxConcurrency on a connection to cap it again.
+    antigravity: 0, kiro: 4, claude: 5, codex: 3,
     "mimo-free": 1, opencode: 1,
     "gemini-cli": 2, qoder: 2,
   };
