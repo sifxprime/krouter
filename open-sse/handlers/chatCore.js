@@ -426,7 +426,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Kiro requests take ~28s so 2 slots/account caps throughput at ~4 req/min
   // per account — nowhere near enough for an IDE that fans out parallel.
   const PROVIDER_CONCURRENCY_DEFAULTS = {
-    antigravity: 2, kiro: 4, claude: 5, codex: 3,
+    antigravity: 4, kiro: 4, claude: 5, codex: 3,
     "mimo-free": 1, opencode: 1,
     "gemini-cli": 2, qoder: 2,
   };
@@ -436,7 +436,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // 503 "busy" loops. Pick a value close to typical request duration so a
   // freeing slot is actually catchable.
   const SEMAPHORE_TIMEOUT_DEFAULTS = {
-    antigravity: 5_000,  // antigravity is fast (~2-5s typical)
+    antigravity: 30_000, // Gemini 4 streams run 15-30s; a 5s wait failed parallel agent requests when one account serves the model
     kiro: 20_000,        // kiro is slow (~28s typical) — wait long enough to catch
     claude: 15_000,      // claude is medium-slow
     codex: 15_000,

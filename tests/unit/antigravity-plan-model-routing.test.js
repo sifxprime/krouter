@@ -30,7 +30,7 @@ vi.mock("open-sse/services/quotaPreflight.js", () => ({
   warmQuotaCache: vi.fn(),
   ensureQuotaCache: vi.fn(async () => {}),
   isModelServedByAccount: vi.fn((provider, id, model) => !(served[id] && !served[id].includes(model))),
-  isModelFamilyServedByAccount: vi.fn(() => true),
+  isModelFamilyServedByAccount: vi.fn((provider, id, model) => !(served[id] && !served[id].includes(model))),
   invalidateQuotaCache: vi.fn(),
   recordQuotaCacheHit: vi.fn(),
 }));
@@ -60,6 +60,11 @@ describe("getProviderCredentials skips accounts whose plan lacks the model", () 
   it("still uses any account for a model all serve", async () => {
     const creds = await getProviderCredentials("antigravity", null, "other");
     expect(creds.connectionId).toBe("ultra");
+  });
+
+  it("never falls back to a non-serving account when the serving one is excluded", async () => {
+    const creds = await getProviderCredentials("antigravity", new Set(["pro"]), "neon");
+    expect(creds?.connectionId).toBeUndefined();
   });
 
   it("keeps all accounts when none serve the model", async () => {

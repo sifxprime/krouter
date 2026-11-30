@@ -268,20 +268,28 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
       return true;
     });
-    // Skip accounts whose plan does not serve the model (learned from the account's
-    // own model list). If that would leave none, keep them all and let upstream answer.
-    // Exact match first; otherwise fall back to "serves any enabled model of the same
-    // family" because Google serves some ids it never lists.
-    let servedConnections = availableConnections;
+    // Skip accounts whose plan does not serve the model (learned from each account's
+    // own model list). Exact match first; otherwise "serves any enabled model of the
+    // same family", because Google serves some ids it never lists.
+    // If NO account in the whole pool (ignoring locks and the retry exclude list)
+    // serves the model, keep everyone and let upstream answer. If some account does
+    // serve it, never route to one that does not: a busy or locked serving account
+    // must surface as "unavailable, retry later", not as a 404 from the wrong plan.
     if (model) {
-      const exact = availableConnections.filter(c => isModelServedByAccount(c.provider, c.id, requestedModel));
-      servedConnections = exact.length > 0
-        ? exact
-        : availableConnections.filter(c => isModelFamilyServedByAccount(c.provider, c.id, requestedModel));
-    }
-    if (servedConnections.length > 0 && servedConnections.length < availableConnections.length) {
-      log.debug("AUTH", `${provider} | skipped ${availableConnections.length - servedConnections.length} account(s) whose plan does not serve ${requestedModel}`);
-      availableConnections.splice(0, availableConnections.length, ...servedConnections);
+      const servesModel = c => isModelServedByAccount(c.provider, c.id, requestedModel);
+      const servesFamily = c => isModelFamilyServedByAccount(c.provider, c.id, requestedModel);
+      const pool = await getCachedConnections(providerId, new Set(), null, true);
+      const pickServing = list => {
+        const exact = list.filter(servesModel);
+        return exact.length > 0 ? exact : list.filter(servesFamily);
+      };
+      if (pickServing(pool).length > 0) {
+        const serving = pickServing(availableConnections);
+        if (serving.length < availableConnections.length) {
+          log.debug("AUTH", `${provider} | skipped ${availableConnections.length - serving.length} account(s) whose plan does not serve ${requestedModel}`);
+          availableConnections.splice(0, availableConnections.length, ...serving);
+        }
+      }
     }
     if (quotaSkipped.length > 0) {
       log.debug("AUTH", `${provider} | quota-preflight skipped ${quotaSkipped.length} (below threshold): ${quotaSkipped.map(id => id.slice(0,8)).join(",")}`);
