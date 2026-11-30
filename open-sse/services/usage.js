@@ -2,7 +2,7 @@
  * Usage Fetcher - Get usage data from provider APIs
  */
 
-import { CLIENT_METADATA, getPlatformUserAgent } from "../config/appConstants.js";
+import { ANTIGRAVITY_HEADERS, CLIENT_METADATA, getPlatformUserAgent } from "../config/appConstants.js";
 import { PROVIDER_MODELS } from "../config/providerModels.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { resolveDefaultProfileArn } from "../config/kiroConstants.js";
@@ -370,7 +370,9 @@ async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptio
         method: "POST",
         headers: {
           "Authorization": `Bearer ${accessToken}`,
-          "User-Agent": ANTIGRAVITY_CONFIG.userAgent,
+          // Same client identity as chat: Google gates the served model list (e.g. the
+          // Gemini 4 family) on it, and the per-account routing filter reads that list.
+          "User-Agent": ANTIGRAVITY_HEADERS["User-Agent"],
           "Content-Type": "application/json",
           "X-Client-Name": "antigravity",
           "X-Client-Version": "1.107.0",

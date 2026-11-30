@@ -141,6 +141,20 @@ export function isModelServedByAccount(provider, connectionId, model) {
   return !!catalogEntry?.upstreamModelId && entry.served.has(catalogEntry.upstreamModelId);
 }
 
+// Family fallback for ids Google serves but never lists (e.g. `gemini-4-neon-high`
+// while the list only has `gemini-4-argon-*`). Returns false only when the account
+// serves no enabled model in the requested model's family (first two dash segments,
+// ignoring `-disabled` placeholders). Fails open when the served set is unknown.
+export function isModelFamilyServedByAccount(provider, connectionId, model) {
+  const entry = cache.get(cacheKey(provider, connectionId));
+  if (!entry || !isCacheUsable(entry) || !entry.served || !model) return true;
+  const family = model.split("-").slice(0, 2).join("-") + "-";
+  for (const id of entry.served) {
+    if (id.startsWith(family) && !id.endsWith("-disabled")) return true;
+  }
+  return false;
+}
+
 // Asynchronous version — actively fetches if cache is missing or stale.
 // Used by the picker when it has time to wait (e.g., explicit preflight call).
 export async function preflightAccount(provider, connectionId, connection, model, threshold = DEFAULT_MIN_REMAINING_PERCENT) {
@@ -245,8 +259,8 @@ export function clearQuotaCache() {
   cache.clear();
   inFlight.clear();
 }
-export function _setQuotaCacheEntry(provider, connectionId, byModel) {
-  cache.set(cacheKey(provider, connectionId), { byModel, fetchedAt: nowMs() });
+export function _setQuotaCacheEntry(provider, connectionId, byModel, served = null) {
+  cache.set(cacheKey(provider, connectionId), { byModel, served: served ? new Set(served) : null, fetchedAt: nowMs() });
 }
 
 // 0.5.33 — quota tracker hardening (Tier 3.C)

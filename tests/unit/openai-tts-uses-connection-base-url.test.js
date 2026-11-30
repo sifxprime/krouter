@@ -39,6 +39,7 @@ vi.mock("open-sse/services/quotaPreflight.js", () => ({
   warmQuotaCache: vi.fn(),
   ensureQuotaCache: vi.fn(async () => {}),
   isModelServedByAccount: vi.fn(() => true),
+  isModelFamilyServedByAccount: vi.fn(() => true),
   invalidateQuotaCache: vi.fn(),
   recordQuotaCacheHit: vi.fn(),
   remainingPctForAccount: vi.fn(() => null),

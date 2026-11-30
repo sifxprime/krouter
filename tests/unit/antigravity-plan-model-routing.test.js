@@ -30,6 +30,7 @@ vi.mock("open-sse/services/quotaPreflight.js", () => ({
   warmQuotaCache: vi.fn(),
   ensureQuotaCache: vi.fn(async () => {}),
   isModelServedByAccount: vi.fn((provider, id, model) => !(served[id] && !served[id].includes(model))),
+  isModelFamilyServedByAccount: vi.fn(() => true),
   invalidateQuotaCache: vi.fn(),
   recordQuotaCacheHit: vi.fn(),
 }));
@@ -72,5 +73,15 @@ describe("isModelServedByAccount (real cache)", () => {
   it("fails open without a cache entry", async () => {
     const real = await vi.importActual("../../open-sse/services/quotaPreflight.js");
     expect(real.isModelServedByAccount("antigravity", "unknown", "neon")).toBe(true);
+  });
+
+  it("matches by family when the id is served but not listed", async () => {
+    const real = await vi.importActual("../../open-sse/services/quotaPreflight.js");
+    real._setQuotaCacheEntry("antigravity", "enabled", {}, ["gemini-4-argon-high", "gemini-2.5-pro"]);
+    real._setQuotaCacheEntry("antigravity", "disabled", {}, ["gemini-4-argon-disabled", "gemini-2.5-pro"]);
+    expect(real.isModelServedByAccount("antigravity", "enabled", "gemini-4-neon-high")).toBe(false);
+    expect(real.isModelFamilyServedByAccount("antigravity", "enabled", "gemini-4-neon-high")).toBe(true);
+    expect(real.isModelFamilyServedByAccount("antigravity", "disabled", "gemini-4-neon-high")).toBe(false);
+    expect(real.isModelFamilyServedByAccount("antigravity", "disabled", "gemini-2.5-pro")).toBe(true);
   });
 });

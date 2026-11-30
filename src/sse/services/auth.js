@@ -2,7 +2,7 @@ import { getProviderConnections, validateApiKey, updateProviderConnection, updat
 import { getCachedConnections, lockAccountInMemory } from "@/shared/services/healthCache.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { ensureQuotaCache, isAccountAboveThreshold, isModelServedByAccount, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
+import { ensureQuotaCache, isAccountAboveThreshold, isModelFamilyServedByAccount, isModelServedByAccount, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
 import { selectAccount, getRoundRobinState } from "open-sse/services/accountSelector.js";
 import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
 import { scoreOf } from "@/shared/services/connectionHealth";
@@ -270,9 +270,15 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     });
     // Skip accounts whose plan does not serve the model (learned from the account's
     // own model list). If that would leave none, keep them all and let upstream answer.
-    const servedConnections = model
-      ? availableConnections.filter(c => isModelServedByAccount(c.provider, c.id, requestedModel))
-      : availableConnections;
+    // Exact match first; otherwise fall back to "serves any enabled model of the same
+    // family" because Google serves some ids it never lists.
+    let servedConnections = availableConnections;
+    if (model) {
+      const exact = availableConnections.filter(c => isModelServedByAccount(c.provider, c.id, requestedModel));
+      servedConnections = exact.length > 0
+        ? exact
+        : availableConnections.filter(c => isModelFamilyServedByAccount(c.provider, c.id, requestedModel));
+    }
     if (servedConnections.length > 0 && servedConnections.length < availableConnections.length) {
       log.debug("AUTH", `${provider} | skipped ${availableConnections.length - servedConnections.length} account(s) whose plan does not serve ${requestedModel}`);
       availableConnections.splice(0, availableConnections.length, ...servedConnections);
