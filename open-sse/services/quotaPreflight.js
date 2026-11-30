@@ -18,6 +18,7 @@
 //   path under 1ms even when /api/usage is mid-fetch.
 
 import { getUsageForProvider } from "./usage.js";
+import { PROVIDER_MODELS } from "../config/providerModels.js";
 
 const DEFAULT_MIN_REMAINING_PERCENT = 2;
 const CACHE_TTL_MS = 60 * 1000; // 60s, same as OmniRoute's CACHE_TTL_MS
@@ -93,8 +94,11 @@ async function fetchAndCache(provider, connectionId, connection) {
     try {
       const usage = await getUsageForProvider(connection);
       const byModel = convertUsageToModelQuotas(usage);
-      if (byModel) {
-        cache.set(key, { byModel, fetchedAt: nowMs() });
+      const served = Array.isArray(usage?.servedModels) && usage.servedModels.length > 0
+        ? new Set(usage.servedModels)
+        : null;
+      if (byModel || served) {
+        cache.set(key, { byModel: byModel || {}, served, fetchedAt: nowMs() });
       }
       return byModel;
     } catch {
@@ -122,6 +126,19 @@ export function isAccountAboveThreshold(provider, connectionId, model, threshold
   const modelQuota = entry.byModel?.[model];
   if (!modelQuota) return true; // no info for this model → can't gate
   return modelQuota.remainingPercentage > threshold;
+}
+
+// Does this account's plan serve `model`? Antigravity accounts on different plans
+// (AI Ultra vs AI Pro) serve different model sets; routing a model to an account
+// that does not serve it always fails. Fails open (true) when the served set is
+// unknown (cold cache, stale cache, usage API error, non-Antigravity provider).
+// `model` may be a catalog id or a wire id; the catalog's upstreamModelId is also tried.
+export function isModelServedByAccount(provider, connectionId, model) {
+  const entry = cache.get(cacheKey(provider, connectionId));
+  if (!entry || !isCacheUsable(entry) || !entry.served || !model) return true;
+  if (entry.served.has(model)) return true;
+  const catalogEntry = (PROVIDER_MODELS.ag || []).find((m) => m.id === model);
+  return !!catalogEntry?.upstreamModelId && entry.served.has(catalogEntry.upstreamModelId);
 }
 
 // Asynchronous version — actively fetches if cache is missing or stale.
@@ -202,6 +219,20 @@ export function warmQuotaCache(connections) {
     // fire-and-forget
     fetchAndCache(c.provider, c.id, c).catch(() => { /* ignore */ });
   }
+}
+
+// Await the first quota/served-model fetch for accounts with no usable cache entry,
+// so the very first request after a restart is already routed by plan. Later
+// requests are served from cache; refresh stays in the background.
+export async function ensureQuotaCache(connections) {
+  if (!Array.isArray(connections)) return;
+  const pending = [];
+  for (const c of connections) {
+    if (!c?.id || c.provider !== "antigravity") continue;
+    if (isCacheUsable(cache.get(cacheKey(c.provider, c.id)))) continue;
+    pending.push(fetchAndCache(c.provider, c.id, c).catch(() => null));
+  }
+  await Promise.all(pending);
 }
 
 // Force-invalidate after a 429 — next preflight gets fresh numbers

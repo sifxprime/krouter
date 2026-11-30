@@ -2,7 +2,7 @@ import { getProviderConnections, validateApiKey, updateProviderConnection, updat
 import { getCachedConnections, lockAccountInMemory } from "@/shared/services/healthCache.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { isAccountAboveThreshold, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
+import { ensureQuotaCache, isAccountAboveThreshold, isModelServedByAccount, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
 import { selectAccount, getRoundRobinState } from "open-sse/services/accountSelector.js";
 import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
 import { scoreOf } from "@/shared/services/connectionHealth";
@@ -244,6 +244,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Fire-and-forget — first request after restart still proceeds without
     // gating (we fail open when cache is cold).
     warmQuotaCache(connections);
+    await ensureQuotaCache(connections);
 
     // Filter out model-locked and excluded connections.
     // bypassModelLock=true is used by "Test Connection" flows — we want to actually
@@ -267,6 +268,15 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
       return true;
     });
+    // Skip accounts whose plan does not serve the model (learned from the account's
+    // own model list). If that would leave none, keep them all and let upstream answer.
+    const servedConnections = model
+      ? availableConnections.filter(c => isModelServedByAccount(c.provider, c.id, requestedModel))
+      : availableConnections;
+    if (servedConnections.length > 0 && servedConnections.length < availableConnections.length) {
+      log.debug("AUTH", `${provider} | skipped ${availableConnections.length - servedConnections.length} account(s) whose plan does not serve ${requestedModel}`);
+      availableConnections.splice(0, availableConnections.length, ...servedConnections);
+    }
     if (quotaSkipped.length > 0) {
       log.debug("AUTH", `${provider} | quota-preflight skipped ${quotaSkipped.length} (below threshold): ${quotaSkipped.map(id => id.slice(0,8)).join(",")}`);
     }

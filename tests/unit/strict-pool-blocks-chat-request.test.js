@@ -29,6 +29,8 @@ vi.mock("@/models", () => ({ getProxyPoolById: vi.fn() }));
 vi.mock("open-sse/services/quotaPreflight.js", () => ({
   isAccountAboveThreshold: vi.fn(() => true),
   warmQuotaCache: vi.fn(),
+  ensureQuotaCache: vi.fn(async () => {}),
+  isModelServedByAccount: vi.fn(() => true),
   invalidateQuotaCache: vi.fn(),
   recordQuotaCacheHit: vi.fn(),
 }));

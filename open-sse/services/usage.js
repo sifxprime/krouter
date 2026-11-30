@@ -470,6 +470,9 @@ async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptio
       plan: subscriptionInfo?.currentTier?.name || "Unknown",
       quotas,
       subscriptionInfo,
+      // Every wire model id this account's plan serves (unfiltered, unlike `quotas`).
+      // Account selection uses it to skip accounts whose plan lacks a requested model.
+      servedModels: data.models && typeof data.models === "object" ? Object.keys(data.models) : null,
     };
   } catch (error) {
     console.error("[Antigravity Usage] Error:", error.message, error.cause);
