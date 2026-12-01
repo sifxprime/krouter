@@ -40,6 +40,14 @@ export function applicabilityEntry() {
   return path.join(packageRoot(), "dist", "core", "applicability.js");
 }
 
+export function googleEntry() {
+  return path.join(packageRoot(), "dist", "core", "google.js");
+}
+
+export function openaiEntry() {
+  return path.join(packageRoot(), "dist", "core", "openai.js");
+}
+
 export function findNpm() {
   try {
     const out = execSync(`${IS_WIN ? "where" : "which"} npm`, {

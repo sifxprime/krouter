@@ -14,6 +14,7 @@ export async function GET() {
       autoInstall: !!settings.pxpipeAutoInstall,
       minChars: settings.pxpipeMinChars,
       timeoutMs: settings.pxpipeTimeoutMs,
+      models: settings.pxpipeModels,
     });
   } catch (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
