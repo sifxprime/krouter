@@ -37,6 +37,9 @@ vi.mock("@/lib/network/connectionProxy", () => ({
 vi.mock("open-sse/services/quotaPreflight.js", () => ({
   isAccountAboveThreshold: vi.fn(() => true),
   warmQuotaCache: vi.fn(),
+  ensureQuotaCache: vi.fn(async () => {}),
+  isModelServedByAccount: vi.fn(() => true),
+  isModelFamilyServedByAccount: vi.fn(() => true),
   invalidateQuotaCache: vi.fn(),
   recordQuotaCacheHit: vi.fn(),
   remainingPctForAccount: vi.fn(() => null),

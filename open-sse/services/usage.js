@@ -2,7 +2,7 @@
  * Usage Fetcher - Get usage data from provider APIs
  */
 
-import { CLIENT_METADATA, getPlatformUserAgent } from "../config/appConstants.js";
+import { ANTIGRAVITY_HEADERS, CLIENT_METADATA, getPlatformUserAgent } from "../config/appConstants.js";
 import { PROVIDER_MODELS } from "../config/providerModels.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { resolveDefaultProfileArn } from "../config/kiroConstants.js";
@@ -36,9 +36,12 @@ const MINIMAX_USAGE_URLS = {
 // Docs: https://vercel.com/docs/ai-gateway/usage
 const VERCEL_AI_GATEWAY_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits";
 
-// Antigravity API config (from Quotio)
+// Antigravity API config — query daily-cloudcode-pa first to match chat routing
+// (open-sse/config/providers.js), because cloudcode-pa omits daily-only models
+// such as gemini-4-hydrogen/neon/carbon from fetchAvailableModels.
 const ANTIGRAVITY_CONFIG = {
-  quotaApiUrl: "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+  quotaApiUrl: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+  fallbackQuotaApiUrl: "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
   loadProjectApiUrl: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
   tokenUrl: "https://oauth2.googleapis.com/token",
   clientId: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
@@ -360,29 +363,50 @@ async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptio
     const subscriptionInfo = await getAntigravitySubscriptionInfo(accessToken, proxyOptions);
     const projectId = subscriptionInfo?.cloudaicompanionProject || null;
 
-    // Fetch quota data with timeout
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
+    // Fetch quota data with timeout. Prefer daily-cloudcode-pa (matching chat
+    // routing so servedModels includes daily-only wire IDs) and fall back to
+    // cloudcode-pa on non-auth/network errors.
+    const fetchAvailableModels = async (url) => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
+      try {
+        return await proxyAwareFetch(url, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${accessToken}`,
+            // Same client identity as chat: Google gates the served model list (e.g. the
+            // Gemini 4 family) on it, and the per-account routing filter reads that list.
+            "User-Agent": ANTIGRAVITY_HEADERS["User-Agent"],
+            "Content-Type": "application/json",
+            "X-Client-Name": "antigravity",
+            "X-Client-Version": "1.107.0",
+            "x-request-source": "local", // MITM bypass
+          },
+          body: JSON.stringify({
+            ...(projectId ? { project: projectId } : {})
+          }),
+          signal: controller.signal,
+        }, proxyOptions);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
 
     let response;
+    let primaryErr = null;
     try {
-      response = await proxyAwareFetch(ANTIGRAVITY_CONFIG.quotaApiUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${accessToken}`,
-          "User-Agent": ANTIGRAVITY_CONFIG.userAgent,
-          "Content-Type": "application/json",
-          "X-Client-Name": "antigravity",
-          "X-Client-Version": "1.107.0",
-          "x-request-source": "local", // MITM bypass
-        },
-        body: JSON.stringify({
-          ...(projectId ? { project: projectId } : {})
-        }),
-        signal: controller.signal,
-      }, proxyOptions);
-    } finally {
-      clearTimeout(timeoutId);
+      response = await fetchAvailableModels(ANTIGRAVITY_CONFIG.quotaApiUrl);
+    } catch (err) {
+      primaryErr = err;
+    }
+
+    if (!response || (!response.ok && response.status !== 401 && response.status !== 403)) {
+      try {
+        const fallbackResponse = await fetchAvailableModels(ANTIGRAVITY_CONFIG.fallbackQuotaApiUrl);
+        if (fallbackResponse) response = fallbackResponse;
+      } catch (fallbackErr) {
+        if (!response) throw primaryErr || fallbackErr;
+      }
     }
 
     if (response.status === 403) {
@@ -470,6 +494,9 @@ async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptio
       plan: subscriptionInfo?.currentTier?.name || "Unknown",
       quotas,
       subscriptionInfo,
+      // Every wire model id this account's plan serves (unfiltered, unlike `quotas`).
+      // Account selection uses it to skip accounts whose plan lacks a requested model.
+      servedModels: data.models && typeof data.models === "object" ? Object.keys(data.models) : null,
     };
   } catch (error) {
     console.error("[Antigravity Usage] Error:", error.message, error.cause);

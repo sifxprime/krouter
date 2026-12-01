@@ -53,4 +53,25 @@ describe("checkFallbackError — model NOT_FOUND handling", () => {
     expect(out.shouldFallback).toBe(true);
     expect(out.accountLock).toBe(true);
   });
+
+  it("allows fallback on Antigravity per-plan 404 (id and ag alias) while keeping 30m model lock", () => {
+    for (const provider of ["antigravity", "ag"]) {
+      const out = checkFallbackError(404, "Requested entity was not found.", 0, provider);
+      expect(out.shouldFallback).toBe(true);
+      expect(out.cooldownMs).toBe(30 * 60 * 1000);
+      expect(out.accountLock).toBe(false);
+
+      const outStatus = checkFallbackError(404, '{"error":{"code":404,"status":"NOT_FOUND"}}', 0, provider);
+      expect(outStatus.shouldFallback).toBe(true);
+      expect(outStatus.cooldownMs).toBe(30 * 60 * 1000);
+    }
+  });
+
+  it("keeps non-Antigravity 404 NOT_FOUND deterministic (shouldFallback:false)", () => {
+    for (const provider of ["gemini", "claude", "openai"]) {
+      const out = checkFallbackError(404, "Requested entity was not found.", 0, provider);
+      expect(out.shouldFallback).toBe(false);
+      expect(out.cooldownMs).toBe(30 * 60 * 1000);
+    }
+  });
 });
