@@ -44,6 +44,7 @@ function resetHealthStateOnActivation(existing, patch) {
       lastError: existing.lastError ?? null,
       lastErrorAt: existing.lastErrorAt ?? null,
       errorCode: existing.errorCode ?? null,
+      lastErrorModel: existing.lastErrorModel ?? null,
     };
   }
   return {
@@ -51,6 +52,7 @@ function resetHealthStateOnActivation(existing, patch) {
     lastError: Object.hasOwn(patch, "lastError") ? patch.lastError : null,
     lastErrorAt: Object.hasOwn(patch, "lastErrorAt") ? patch.lastErrorAt : null,
     errorCode: null,
+    lastErrorModel: null,
   };
 }
 

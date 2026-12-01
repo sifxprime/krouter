@@ -173,6 +173,30 @@ export function getModelLockKey(model) {
   return model ? `${MODEL_LOCK_PREFIX}${model}` : MODEL_LOCK_ALL;
 }
 
+function parseLockMs(value) {
+  if (!value) return 0;
+  const t = new Date(value).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * Get the active lock expiry for a specific model (or account-wide when model is null).
+ * Returns the later of `modelLock_${model}` and `modelLock___all` if still in the future,
+ * matching `isModelLockActive(connection, model)` semantics.
+ * @param {object|null} connection
+ * @param {string|null} [model]
+ * @param {number} [now]
+ * @returns {string|null} ISO timestamp, or null when not actively locked
+ */
+export function getModelLockUntil(connection, model = null, now = Date.now()) {
+  if (!connection) return null;
+  const expiryMs = Math.max(
+    parseLockMs(connection[getModelLockKey(model)]),
+    parseLockMs(connection[MODEL_LOCK_ALL])
+  );
+  return expiryMs > now ? new Date(expiryMs).toISOString() : null;
+}
+
 /**
  * Check if a model lock on a connection is still active.
  * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
@@ -181,26 +205,30 @@ export function isModelLockActive(connection, model) {
   // 0.5.164 — locked until the LATER of the model's key and modelLock___all. The
   // old `connection[key] || connection[MODEL_LOCK_ALL]` let an expired per-model
   // key (only cleared on a success) hide an active account-wide monthly hold.
-  const lockMs = (v) => (v ? new Date(v).getTime() || 0 : 0);
-  const expiryMs = Math.max(lockMs(connection[getModelLockKey(model)]), lockMs(connection[MODEL_LOCK_ALL]));
-  return expiryMs > Date.now();
+  return getModelLockUntil(connection, model) !== null;
 }
 
 /**
- * Get earliest active model lock expiry across all modelLock_* fields.
- * Used for UI cooldown display.
+ * Get earliest active model lock expiry.
+ * When `model` is provided, returns the active lock expiry for that model
+ * (`max(modelLock_${model}, modelLock___all)` if > now), matching `isModelLockActive`.
+ * When `model` is omitted/null, scans all `modelLock_*` fields (used for UI cooldown display).
+ * @param {object|null} connection
+ * @param {string|null} [model]
+ * @param {number} [now]
+ * @returns {string|null} ISO timestamp
  */
-export function getEarliestModelLockUntil(connection) {
+export function getEarliestModelLockUntil(connection, model = null, now = Date.now()) {
   if (!connection) return null;
+  if (model) return getModelLockUntil(connection, model, now);
   let earliest = null;
-  const now = Date.now();
   for (const [key, val] of Object.entries(connection)) {
     if (!key.startsWith(MODEL_LOCK_PREFIX) || !val) continue;
     const t = new Date(val).getTime();
-    if (t <= now) continue;
-    if (!earliest || t < earliest) earliest = t;
+    if (!Number.isFinite(t) || t <= now) continue;
+    if (earliest === null || t < earliest) earliest = t;
   }
-  return earliest ? new Date(earliest).toISOString() : null;
+  return earliest !== null ? new Date(earliest).toISOString() : null;
 }
 
 /**

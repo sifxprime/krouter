@@ -1,7 +1,7 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, updateProviderConnectionAtomic, getSettings } from "@/lib/localDb";
 import { getCachedConnections, lockAccountInMemory } from "@/shared/services/healthCache.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
+import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getModelLockUntil } from "open-sse/services/accountFallback.js";
 import { isAccountAboveThreshold, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
 import { selectAccount, getRoundRobinState } from "open-sse/services/accountSelector.js";
 import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
@@ -135,16 +135,34 @@ export function openrouterFreeDailyCapHold(status, errorText, provider, now = Da
  */
 export function deriveUnavailableResult(allConns, provider, model) {
   if (!Array.isArray(allConns) || allConns.length === 0) return null;
-  const lockedConns = allConns.filter(c => isModelLockActive(c, model));
-  const earliest = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean).sort()[0] || null;
+  const now = Date.now();
+  let earliest = null;
+  let earliestMs = Infinity;
+  let earliestConn = null;
+  for (const c of allConns) {
+    const lockUntil = getModelLockUntil(c, model, now);
+    if (!lockUntil) continue;
+    const ms = new Date(lockUntil).getTime();
+    if (ms < earliestMs) {
+      earliestMs = ms;
+      earliest = lockUntil;
+      earliestConn = c;
+    }
+  }
   if (earliest) {
-    const earliestConn = lockedConns[0];
+    // Only attribute connection-level lastError/errorCode when it applies to this
+    // model (matching lastErrorModel, account-wide lock with null lastErrorModel,
+    // or legacy rows without lastErrorModel). Prevents a stale 404 from another
+    // model from poisoning a 503 rate-limited response via parkedAccountStatus().
+    const errorAppliesToModel = !model
+      || !earliestConn?.lastErrorModel
+      || earliestConn.lastErrorModel === model;
     return {
       allRateLimited: true,
       retryAfter: earliest,
       retryAfterHuman: formatRetryAfter(earliest),
-      lastError: earliestConn?.lastError || null,
-      lastErrorCode: earliestConn?.errorCode || null,
+      lastError: errorAppliesToModel ? (earliestConn?.lastError || null) : null,
+      lastErrorCode: errorAppliesToModel ? (earliestConn?.errorCode || null) : null,
     };
   }
   if (allConns.some(c => c.isPermanentlyBanned)) {
@@ -276,7 +294,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       const excluded = excludeSet.has(c.id);
       const locked = isModelLockActive(c, model);
       if (excluded || locked) {
-        const lockUntil = getEarliestModelLockUntil(c);
+        const lockUntil = getModelLockUntil(c, model);
         // 0.5.41 — distinguish per-model lock from account-wide lock. The
         // previous formatter always said "modelLocked(<model>)" which made
         // it look like only one model was locked when in reality the WHOLE
@@ -569,7 +587,8 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     }
     // Account-wide lock for a verify-ban (accountLock) OR a monthly hold (GitHub,
     // Anthropic spend limit) — only accountLock escalates banCount above (a quota).
-    const lockUpdate = (accountLock || monthlyResetAtMs)
+    const isAccountLock = Boolean(accountLock || monthlyResetAtMs);
+    const lockUpdate = isAccountLock
       ? buildModelLockUpdate(null, cooldownMs)   // null → modelLock___all
       : buildModelLockUpdate(model, cooldownMs);
     lockKey = Object.keys(lockUpdate)[0];
@@ -599,6 +618,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
         : (spendLimitHold?.reason || freeDailyHold?.reason || (_tpmRateLimit_for_reason ? `TPM rate-limited (per-minute window) — daily quota healthy, retries in ~90s` : reason)),
       errorCode: status,
       lastErrorAt: new Date().toISOString(),
+      lastErrorModel: isAccountLock ? null : (model || null),
       backoffLevel: newBackoffLevel ?? backoffLevel,
     };
   });
@@ -673,7 +693,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
   if (remainingActiveLocks.length === 0) {
     // 0.5.93 — a successful response ends the ban streak. Also clears the
     // chronicallyBanned flag so the account can rejoin the rotation cleanly.
-    Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, backoffLevel: 0, isPermanentlyBanned: false, bannedAt: null, banCount: 0, chronicallyBanned: false });
+    Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, errorCode: null, lastErrorModel: null, backoffLevel: 0, isPermanentlyBanned: false, bannedAt: null, banCount: 0, chronicallyBanned: false });
   } else if (model) {
     // 0.5.100 — Fix "working but error still showing" (user report on Grok).
     // If the account previously accumulated per-model locks for other models
@@ -681,7 +701,17 @@ export async function clearAccountError(connectionId, currentConnection, model =
     // reflect health regardless of those unrelated locks. Clear only the
     // account-scoped signals; keep the per-model locks intact so other-model
     // requests still respect their cooldowns.
-    Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, backoffLevel: 0, isPermanentlyBanned: false, bannedAt: null, banCount: 0, chronicallyBanned: false });
+    Object.assign(clearObj, {
+      testStatus: "active",
+      lastError: null,
+      lastErrorAt: null,
+      ...(conn.lastErrorModel === model ? { errorCode: null, lastErrorModel: null } : {}),
+      backoffLevel: 0,
+      isPermanentlyBanned: false,
+      bannedAt: null,
+      banCount: 0,
+      chronicallyBanned: false,
+    });
   }
 
   await updateProviderConnection(connectionId, clearObj);
