@@ -25,15 +25,25 @@ function skipped(reason, extra = {}) {
   return { body: null, summary: { applied: false, reason, ...extra } };
 }
 
-// Transform a Claude-format request body through pxpipe. Returns
-// { body: <new body object> | null, summary } — body is null when nothing changed.
+const SUPPORTED_PXPIPE_FORMATS = new Set([
+  FORMATS.CLAUDE,
+  FORMATS.GEMINI,
+  FORMATS.GEMINI_CLI,
+  FORMATS.ANTIGRAVITY,
+  FORMATS.OPENAI,
+  FORMATS.OPENAI_RESPONSES,
+  FORMATS.OPENAI_RESPONSE,
+]);
+
+// Transform a supported request body through pxpipe (Claude, Gemini/Antigravity,
+// OpenAI Chat/Responses). Returns { body: <new body object> | null, summary }.
 // opts.transform is injected by the host (src side) so open-sse stays free of
 // filesystem/install concerns and remains usable standalone.
 export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform } = {}) {
   if (!enabled) return skipped("disabled");
   if (typeof transform !== "function") return skipped("not_installed");
   if (!body) return skipped("missing_body");
-  if (format !== FORMATS.CLAUDE) return skipped("unsupported_format", { detail: format });
+  if (!SUPPORTED_PXPIPE_FORMATS.has(format)) return skipped("unsupported_format", { detail: format });
 
   const startedAt = Date.now();
   const originalChars = bodyChars(body);
@@ -45,12 +55,13 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   try {
     const encoded = new TextEncoder().encode(JSON.stringify(body));
     const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
-    // transformAnthropicMessages is local CPU work and can't be aborted; race a
-    // timer and discard the result if it loses (input body is never mutated).
+    // Transform is local CPU work and can't be aborted; race a timer and discard
+    // the result if it loses (input body is never mutated).
     const result = await Promise.race([
       transform({
         body: encoded,
         model,
+        format,
         options: { minCompressChars: threshold },
       }),
       new Promise((resolve) => setTimeout(() => resolve(null), budget)),
@@ -69,11 +80,13 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
     const info = result.info || {};
     const imagedChars = info.compressedChars || 0;
     // The transformed body is BIGGER in bytes (base64 PNGs) but cheaper in tokens:
-    // images bill by pixels (Anthropic: pixels/750), not by encoded length. So the
-    // after-estimate is remaining-text tokens + image tokens — never chars/4 of the
-    // new body. Provider-billed usage recorded per request stays the ground truth.
+    // images bill by pixels/tiles, not encoded length. Prefer the package's exact
+    // model-aware imageTokens when present, else fall back to Anthropic pixels/750.
     const imageTokensEst = info.imageTokens
       || (info.imagePixels ? Math.round(info.imagePixels / 750) : (info.imageCount || 0) * 4761);
+    const untouchedChars = Math.max(0, originalChars - imagedChars);
+    const baselineImaged = info.baselineImagedTokens || estTokens(imagedChars);
+    const nativeInjected = info.nativeInjectedTokens || 0;
     const summary = {
       applied: true,
       reason: "applied",
@@ -82,8 +95,8 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
       imagedChars,
       imageCount: info.imageCount || 0,
       imageBytes: info.imageBytes || 0,
-      tokensBeforeEst: info.baselineTokens || estTokens(originalChars),
-      tokensAfterEst: estTokens(Math.max(0, originalChars - imagedChars)) + imageTokensEst,
+      tokensBeforeEst: info.baselineTokens || (estTokens(untouchedChars) + baselineImaged),
+      tokensAfterEst: estTokens(untouchedChars) + imageTokensEst + nativeInjected,
       durationMs: Date.now() - startedAt,
       cacheOwnsControl: result.cache?.ownsCacheControl === true,
     };

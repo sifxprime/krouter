@@ -30,12 +30,50 @@ describe("compressWithPxpipe gates", () => {
     expect(summary.reason).toBe("not_installed");
   });
 
-  it("skips non-Claude formats", async () => {
+  it("skips unsupported formats", async () => {
     const transform = vi.fn();
-    const { body, summary } = await compressWithPxpipe(claudeBody(), { enabled: true, format: "openai", transform });
+    const { body, summary } = await compressWithPxpipe(claudeBody(), { enabled: true, format: "ollama", transform });
     expect(body).toBeNull();
     expect(summary.reason).toBe("unsupported_format");
     expect(transform).not.toHaveBeenCalled();
+  });
+
+  it("dispatches antigravity, gemini, and openai formats and honors package token metrics", async () => {
+    for (const fmt of ["antigravity", "gemini", "gemini-cli", "openai", "openai-responses"]) {
+      const seen = [];
+      const out = { request: { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "abc" } }] }] } };
+      const transform = async (input) => {
+        seen.push(input);
+        return {
+          applied: true,
+          reason: "applied",
+          body: new TextEncoder().encode(JSON.stringify(out)),
+          info: {
+            compressed: true,
+            compressedChars: 24000,
+            imageCount: 1,
+            imageBytes: 1234,
+            imageTokens: 1078,
+            baselineImagedTokens: 6000,
+            nativeInjectedTokens: 40,
+          },
+          cache: { ownsCacheControl: false, markerCount: 0 },
+        };
+      };
+      const { body, summary } = await compressWithPxpipe(claudeBody(), {
+        enabled: true,
+        format: fmt,
+        model: fmt === "openai" ? "gpt-5.6-sol" : "gemini-4-hydrogen-high",
+        minChars: 1000,
+        transform,
+      });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].format).toBe(fmt);
+      expect(body).toEqual(out);
+      expect(summary.applied).toBe(true);
+      expect(summary.tokensBeforeEst).toBeGreaterThan(summary.tokensAfterEst);
+      expect(summary.tokensAfterEst).toBe(Math.round((summary.originalChars - 24000) / 4) + 1078 + 40);
+    }
   });
 
   it("bypasses small prompts below minChars", async () => {
@@ -140,12 +178,68 @@ describe("pxpipe model allowlist (0.5.112 fix — feature was inert without it)"
     expect(src).toMatch(/claude-opus-4/);
   });
 
-  it("the loader exposes configureModelBases + install exposes applicabilityEntry", async () => {
+  it("settings default the allowlist to vision-capable Claude and Gemini bases", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync("src/lib/db/repos/settingsRepo.js", "utf8");
+    expect(src).toMatch(/pxpipeModels:\s*\[[^\]]*"gemini"/);
+  });
+
+  it("the loader exposes configureModelBases + install exposes format entrypoints", async () => {
     const loader = await import("@/lib/pxpipe/loader.js");
     const install = await import("@/lib/pxpipe/install.js");
     expect(typeof loader.configureModelBases).toBe("function");
     expect(typeof install.applicabilityEntry).toBe("function");
+    expect(typeof install.googleEntry).toBe("function");
+    expect(typeof install.openaiEntry).toBe("function");
     // configureModelBases must not throw when the package isn't loadable.
-    await loader.configureModelBases(["claude-opus-4"]);
+    await loader.configureModelBases(["claude-opus-4", "gemini"]);
+  });
+});
+
+describe("pxpipe live package multi-format integration", () => {
+  it("compresses an Antigravity Gemini 4 request envelope when pxpipe-proxy is installed", async () => {
+    const install = await import("@/lib/pxpipe/install.js");
+    if (!install.getInstallInfo().installed) return;
+
+    const loader = await import("@/lib/pxpipe/loader.js");
+    await loader.configureModelBases(["gemini", "claude-opus-5-5"]);
+    const transform = await loader.getTransform();
+    expect(typeof transform).toBe("function");
+
+    const bigSystem = Array.from({ length: 320 }, (_, i) =>
+      `Rule ${i}: Always verify schema invariants, handle pagination cursors, and emit structured diagnostics.`
+    ).join("\n");
+    const agyBody = {
+      project: "test-proj",
+      model: "gemini-4-hydrogen-high",
+      request: {
+        systemInstruction: { parts: [{ text: bigSystem }] },
+        contents: [{ role: "user", parts: [{ text: "Summarize rule 42." }] }],
+      },
+    };
+
+    const { body, summary } = await compressWithPxpipe(agyBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-hydrogen-high",
+      minChars: 1000,
+      transform,
+    });
+    expect(summary.applied).toBe(true);
+    expect(summary.imageCount).toBeGreaterThanOrEqual(1);
+    expect(summary.tokensAfterEst).toBeLessThan(summary.tokensBeforeEst);
+    const parts = body?.request?.contents?.[0]?.parts || [];
+    expect(parts.some((p) => p?.inlineData?.mimeType === "image/png" && typeof p.inlineData.data === "string")).toBe(true);
+
+    // Unmeasured model safely fails open without throwing.
+    const unsupported = await compressWithPxpipe(agyBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-3.5-flash-lite",
+      minChars: 1000,
+      transform,
+    });
+    expect(unsupported.body).toBeNull();
+    expect(unsupported.summary.reason).toBe("unsupported_model");
   });
 });

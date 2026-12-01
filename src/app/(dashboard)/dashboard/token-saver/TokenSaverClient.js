@@ -25,6 +25,22 @@ export default function TokenSaverClient() {
     useState(false);
   const [headroomActionLoading, setHeadroomActionLoading] = useState(false);
   const [headroomActionError, setHeadroomActionError] = useState("");
+  const [pxpipeEnabled, setPxpipeEnabled] = useState(false);
+  const [pxpipeMinChars, setPxpipeMinChars] = useState("25000");
+  const [pxpipeModels, setPxpipeModels] = useState(
+    "claude-fable-5, claude-opus-5-5, claude-opus-4, claude-sonnet-4, claude-haiku-4, gemini"
+  );
+  const [pxpipeStatus, setPxpipeStatus] = useState({
+    installed: false,
+    installing: false,
+    running: false,
+    version: null,
+    npmAvailable: true,
+    loading: true,
+  });
+  const [showPxpipeModal, setShowPxpipeModal] = useState(false);
+  const [pxpipeActionLoading, setPxpipeActionLoading] = useState(false);
+  const [pxpipeActionError, setPxpipeActionError] = useState("");
   const [cavemanEnabled, setCavemanEnabled] = useState(false);
   const [cavemanLevel, setCavemanLevel] = useState("full");
   const [ponytailEnabled, setPonytailEnabled] = useState(false);
@@ -138,6 +154,90 @@ export default function TokenSaverClient() {
     }
   }, [refreshHeadroomStatus]);
 
+  const refreshPxpipeStatus = useCallback(async () => {
+    setPxpipeStatus((s) => ({ ...s, loading: true }));
+    try {
+      const res = await fetch("/api/pxpipe/status", {
+        headers: { "Cache-Control": "no-store" },
+      });
+      const data = await res.json();
+      setPxpipeStatus({ ...data, loading: false });
+    } catch {
+      setPxpipeStatus((s) => ({
+        ...s,
+        installed: false,
+        running: false,
+        loading: false,
+      }));
+    }
+  }, []);
+
+  const handlePxpipeEnabled = async (value) => {
+    setPxpipeEnabled(value);
+    await patchSetting({ pxpipeEnabled: value });
+    if (value && !pxpipeStatus.running) {
+      fetch("/api/pxpipe/start", { method: "POST" })
+        .then(() => refreshPxpipeStatus())
+        .catch(() => {});
+    }
+  };
+
+  const handlePxpipeInstall = useCallback(async () => {
+    setPxpipeActionError("");
+    setPxpipeActionLoading(true);
+    try {
+      const res = await fetch("/api/pxpipe/install", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to install PXPIPE");
+      await refreshPxpipeStatus();
+    } catch (e) {
+      setPxpipeActionError(e.message);
+    } finally {
+      setPxpipeActionLoading(false);
+    }
+  }, [refreshPxpipeStatus]);
+
+  const handlePxpipeStart = useCallback(async () => {
+    setPxpipeActionError("");
+    setPxpipeActionLoading(true);
+    try {
+      const res = await fetch("/api/pxpipe/start", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to start PXPIPE");
+      await refreshPxpipeStatus();
+    } catch (e) {
+      setPxpipeActionError(e.message);
+    } finally {
+      setPxpipeActionLoading(false);
+    }
+  }, [refreshPxpipeStatus]);
+
+  const handlePxpipeStop = useCallback(async () => {
+    setPxpipeActionLoading(true);
+    try {
+      await fetch("/api/pxpipe/stop", { method: "POST" });
+      await refreshPxpipeStatus();
+    } finally {
+      setPxpipeActionLoading(false);
+    }
+  }, [refreshPxpipeStatus]);
+
+  const handlePxpipeMinCharsBlur = async () => {
+    const parsed = Number.parseInt(pxpipeMinChars, 10);
+    const next = Number.isFinite(parsed) && parsed > 0 ? parsed : 25000;
+    setPxpipeMinChars(String(next));
+    await patchSetting({ pxpipeMinChars: next });
+  };
+
+  const handlePxpipeModelsBlur = async () => {
+    const list = pxpipeModels
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setPxpipeModels(list.join(", "));
+    await patchSetting({ pxpipeModels: list });
+  };
+
   const handleCavemanLevel = (level) => {
     setCavemanLevel(level);
     patchSetting({ cavemanLevel: level });
@@ -166,12 +266,18 @@ export default function TokenSaverClient() {
           setCavemanLevel(data.cavemanLevel || "full");
           setPonytailEnabled(!!data.ponytailEnabled);
           setPonytailLevel(data.ponytailLevel || "full");
+          setPxpipeEnabled(!!data.pxpipeEnabled);
+          if (data.pxpipeMinChars) setPxpipeMinChars(String(data.pxpipeMinChars));
+          if (Array.isArray(data.pxpipeModels)) {
+            setPxpipeModels(data.pxpipeModels.join(", "));
+          }
           refreshHeadroomStatus();
+          refreshPxpipeStatus();
         }
       } catch {}
     };
     loadSettings();
-  }, [refreshHeadroomStatus]);
+  }, [refreshHeadroomStatus, refreshPxpipeStatus]);
 
   const headroomRunning = !!headroomStatus.running;
   const headroomStatusLabel = headroomStatus.loading
@@ -187,6 +293,15 @@ export default function TokenSaverClient() {
   const headroomCanStart = !!headroomStatus.canStart;
   const headroomManaged =
     headroomLocalUrl && !!headroomStatus.managedPid;
+  const pxpipeRunning = !!pxpipeStatus.running;
+  const pxpipeInstalled = !!pxpipeStatus.installed;
+  const pxpipeStatusLabel = pxpipeStatus.loading
+    ? "Checking…"
+    : pxpipeRunning
+      ? `Running${pxpipeStatus.version ? ` (v${pxpipeStatus.version})` : ""}`
+      : pxpipeInstalled
+        ? "Stopped"
+        : "Not installed";
 
   return (
     <div className="flex flex-col gap-6">
@@ -258,6 +373,48 @@ export default function TokenSaverClient() {
           <Toggle
             checked={headroomEnabled}
             onChange={() => handleHeadroomEnabled(!headroomEnabled)}
+          />
+        </div>
+        <div className="flex items-center justify-between py-4 border-b border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-3 flex-wrap">
+              <p className="font-medium">
+                Render bulky context as images{" "}
+                <a
+                  href="https://github.com/teamchong/pxpipe"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs font-normal text-primary underline hover:opacity-80"
+                >
+                  (PXPIPE)
+                </a>
+              </p>
+              <span
+                className={`text-xs px-2 py-0.5 rounded ${pxpipeRunning ? "bg-success/15 text-success" : "bg-warning/15 text-warning"}`}
+              >
+                {pxpipeStatusLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPxpipeModal(true)}
+                className="text-xs text-primary underline hover:opacity-80"
+              >
+                {pxpipeInstalled ? "Manage" : "Setup"}
+              </button>
+              <a
+                href="/dashboard/pxpipe"
+                className="text-xs text-text-muted underline hover:text-primary"
+              >
+                Stats
+              </a>
+            </div>
+            <p className="text-sm text-text-muted mt-1">
+              Encode large prompts/history into dense PNGs for vision-capable Claude, Gemini/Antigravity, and GPT models
+            </p>
+          </div>
+          <Toggle
+            checked={pxpipeEnabled}
+            onChange={() => handlePxpipeEnabled(!pxpipeEnabled)}
           />
         </div>
         <div className="flex items-center justify-between pt-4 gap-4 flex-wrap">
@@ -453,6 +610,98 @@ export default function TokenSaverClient() {
             </Button>
             <Button
               onClick={() => setShowHeadroomInstallModal(false)}
+              fullWidth
+            >
+              Done
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={showPxpipeModal}
+        title={pxpipeInstalled ? "PXPIPE" : "Setup PXPIPE"}
+        onClose={() => setShowPxpipeModal(false)}
+      >
+        <div className="flex flex-col gap-4">
+          <div className="flex items-center justify-between text-sm">
+            <span>Status</span>
+            <span className={pxpipeRunning ? "text-success" : "text-warning"}>
+              {pxpipeStatusLabel}
+            </span>
+          </div>
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-medium">Minimum request size (chars)</p>
+            <Input
+              value={pxpipeMinChars}
+              onChange={(e) => setPxpipeMinChars(e.target.value)}
+              onBlur={handlePxpipeMinCharsBlur}
+              placeholder="25000"
+              className="font-mono text-sm"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-medium">Allowed model prefixes (CSV)</p>
+            <Input
+              value={pxpipeModels}
+              onChange={(e) => setPxpipeModels(e.target.value)}
+              onBlur={handlePxpipeModelsBlur}
+              placeholder="claude-fable-5, claude-opus-5-5, claude-opus-4, claude-sonnet-4, claude-haiku-4, gemini"
+              className="font-mono text-sm"
+            />
+            <p className="text-xs text-text-muted">
+              Only vision-capable models listed here are imaged (prefix-matched).
+            </p>
+          </div>
+          {!pxpipeInstalled ? (
+            <Button
+              onClick={handlePxpipeInstall}
+              fullWidth
+              disabled={pxpipeActionLoading || !pxpipeStatus.npmAvailable}
+            >
+              {pxpipeActionLoading ? "Installing…" : "Install pxpipe-proxy"}
+            </Button>
+          ) : pxpipeRunning ? (
+            <div className="flex gap-2">
+              <Button
+                onClick={handlePxpipeStop}
+                variant="ghost"
+                fullWidth
+                disabled={pxpipeActionLoading}
+              >
+                {pxpipeActionLoading ? "Stopping…" : "Unload"}
+              </Button>
+              <Button
+                onClick={handlePxpipeInstall}
+                variant="ghost"
+                fullWidth
+                disabled={pxpipeActionLoading}
+              >
+                {pxpipeActionLoading ? "Updating…" : "Reinstall / Update"}
+              </Button>
+            </div>
+          ) : (
+            <Button
+              onClick={handlePxpipeStart}
+              fullWidth
+              disabled={pxpipeActionLoading}
+            >
+              {pxpipeActionLoading ? "Loading…" : "Load PXPIPE"}
+            </Button>
+          )}
+          {pxpipeActionError && (
+            <p className="text-sm text-warning">{pxpipeActionError}</p>
+          )}
+          <div className="flex gap-2">
+            <Button
+              onClick={() => refreshPxpipeStatus()}
+              variant="ghost"
+              fullWidth
+            >
+              Recheck
+            </Button>
+            <Button
+              onClick={() => setShowPxpipeModal(false)}
               fullWidth
             >
               Done
