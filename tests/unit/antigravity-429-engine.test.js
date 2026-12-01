@@ -3,6 +3,7 @@ import { describe, expect, it, beforeEach } from "vitest";
 import {
   classify429,
   decide429,
+  isCreditsExhaustedMessage,
   recordCreditsFailure,
   isCreditsDisabled,
   resetCreditsFailure,
@@ -18,16 +19,26 @@ describe("classify429", () => {
     expect(classify429("quota_exhausted")).toBe("quota_exhausted");
   });
 
-  it("returns 'quota_exhausted' for credits messages", () => {
+  it("returns 'quota_exhausted' for genuine credits messages", () => {
     expect(classify429("Insufficient credits remaining")).toBe("quota_exhausted");
     expect(classify429("credit balance is empty")).toBe("quota_exhausted");
-    expect(classify429("resource has been exhausted")).toBe("quota_exhausted");
+    expect(classify429("google_one_ai plan credits depleted")).toBe("quota_exhausted");
+    expect(classify429("minimumCreditAmountForUsage not met")).toBe("quota_exhausted");
+    expect(classify429("Resource has been exhausted: insufficient credits")).toBe("quota_exhausted");
   });
 
-  it("returns 'rate_limited' for RPM-style messages", () => {
+  it("returns 'rate_limited' for RPM-style and bare RESOURCE_EXHAUSTED messages", () => {
     expect(classify429("Too many requests per minute")).toBe("rate_limited");
     expect(classify429("Rate limit exceeded")).toBe("rate_limited");
     expect(classify429("rate_limit reached")).toBe("rate_limited");
+    expect(classify429("Resource has been exhausted (e.g. check quota).")).toBe("rate_limited");
+  });
+
+  it("distinguishes genuine credits exhaustion from bare RESOURCE_EXHAUSTED", () => {
+    expect(isCreditsExhaustedMessage("google_one_ai")).toBe(true);
+    expect(isCreditsExhaustedMessage("Insufficient credits remaining")).toBe(true);
+    expect(isCreditsExhaustedMessage("minimumCreditAmountForUsage")).toBe(true);
+    expect(isCreditsExhaustedMessage("Resource has been exhausted (e.g. check quota).")).toBe(false);
   });
 
   it("returns 'soft_rate_limit' for transient messages", () => {

@@ -82,8 +82,19 @@ export async function parseUpstreamError(response, executor = null) {
       if (parsed && typeof parsed === "object") {
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
         // Prefer body-derived resetsAtMs (more precise for codex/gemini-cli),
-        // fall back to header-derived for everything else.
-        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs || headerResetsAtMs };
+        // fall back to header-derived for everything else. Only propagate a
+        // synthetic heuristicCooldownMs when neither body nor headers supplied
+        // a real upstream reset timestamp.
+        const resetsAtMs = parsed.resetsAtMs || headerResetsAtMs;
+        const heuristicCooldownMs = !resetsAtMs && parsed.heuristicCooldownMs > 0
+          ? parsed.heuristicCooldownMs
+          : undefined;
+        return {
+          statusCode: parsed.status || response.status,
+          message: msg,
+          resetsAtMs,
+          ...(heuristicCooldownMs ? { heuristicCooldownMs } : {}),
+        };
       }
     } catch { /* fall through to default parsing */ }
   }

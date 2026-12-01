@@ -3,6 +3,7 @@ import { getCachedConnections, lockAccountInMemory } from "@/shared/services/hea
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { isAccountAboveThreshold, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
+import { isCreditsExhaustedMessage } from "open-sse/services/antigravity429Engine.js";
 import { selectAccount, getRoundRobinState } from "open-sse/services/accountSelector.js";
 import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
 import { scoreOf } from "@/shared/services/connectionHealth";
@@ -431,7 +432,7 @@ function extractVerificationUrl(errorText) {
   return match ? match[0] : null;
 }
 
-export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null) {
+export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null, options = null) {
   if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 100) : "Provider error";
@@ -481,6 +482,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       cooldownMs = Math.min(resetsAtMs - Date.now(), MAX_QUOTA_RESET_COOLDOWN_MS);
       newBackoffLevel = 0;
       permanent = false;
+    } else if (options?.heuristicCooldownMs && options.heuristicCooldownMs > 0) {
+      shouldFallback = true;
+      // Synthetic heuristic cooldown from classifier (e.g. antigravity429Engine)
+      // when upstream omitted a reset time. Unlike resetsAtMs, this does NOT set
+      // hasPreciseReset below, so healthy-quota TPM disambiguation still applies.
+      cooldownMs = Math.min(options.heuristicCooldownMs, MAX_QUOTA_RESET_COOLDOWN_MS);
+      newBackoffLevel = 0;
+      permanent = false;
     } else {
       // 0.5.166 — pass the provider so provider-scoped rules (Codex plan rejection) apply (upstream 9f41ee75).
       ({ shouldFallback, cooldownMs, newBackoffLevel, accountLock, permanent } = checkFallbackError(status, errorText, backoffLevel, provider));
@@ -500,7 +509,9 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     const errorTextLower = typeof errorText === "string" ? errorText.toLowerCase() : "";
     const looksLikeQuotaError = errorTextLower.includes("quota reached")
       || errorTextLower.includes("rate limit")
-      || errorTextLower.includes("too many requests");
+      || errorTextLower.includes("too many requests")
+      || errorTextLower.includes("resource has been exhausted");
+    const isCreditsExhausted = isCreditsExhaustedMessage(errorTextLower);
 
     // 0.5.69 — refuse to downgrade to TPM if Google's message explicitly tells
     // us the reset window is hours/days away. TPM windows reset in seconds-
@@ -517,7 +528,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     const hasPreciseReset = !!(resetsAtMs && resetsAtMs > Date.now());
 
     let isTpmRateLimit = false;
-    if (status === 429 && looksLikeQuotaError && provider && model && connectionId && !hasHoursOrDaysReset && !hasPreciseReset && !monthlyResetAtMs && !freeDailyHold) {
+    if (status === 429 && looksLikeQuotaError && !isCreditsExhausted && provider && model && connectionId && !hasHoursOrDaysReset && !hasPreciseReset && !monthlyResetAtMs && !freeDailyHold) {
       // Re-check the cached daily quota for THIS model. If it's well above the
       // skip threshold, the 429 isn't about daily budget — it's TPM.
       const dailyOk = isAccountAboveThreshold(provider, connectionId, model, TPM_HEALTHY_QUOTA_THRESHOLD);

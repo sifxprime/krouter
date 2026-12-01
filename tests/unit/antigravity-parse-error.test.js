@@ -84,4 +84,38 @@ describe("AntigravityExecutor.parseError", () => {
     expect(parsed.status).toBe(429);
     expect(parsed.resetsAtMs).toBeNull();
   });
+
+  it("does not synthesize resetsAtMs for bare 'Resource has been exhausted (e.g. check quota).'", () => {
+    const bodyText = JSON.stringify({
+      error: {
+        code: 429,
+        message: "Resource has been exhausted (e.g. check quota).",
+        status: "RESOURCE_EXHAUSTED",
+      },
+    });
+    const parsed = executor.parseError(makeResponse(429), bodyText);
+    expect(parsed.status).toBe(429);
+    expect(parsed.resetsAtMs).toBeNull();
+    expect(parsed.heuristicCooldownMs).toBe(60_000);
+  });
+
+  it("keeps heuristicCooldownMs separate from resetsAtMs for genuine credits exhaustion without RetryInfo", () => {
+    const bodyText = JSON.stringify({
+      error: {
+        code: 429,
+        message: "google_one_ai: insufficient credits",
+        status: "RESOURCE_EXHAUSTED",
+      },
+    });
+    const parsed = executor.parseError(makeResponse(429), bodyText);
+    expect(parsed.status).toBe(429);
+    expect(parsed.resetsAtMs).toBeNull();
+    expect(parsed.heuristicCooldownMs).toBe(24 * 60 * 60 * 1000);
+  });
+
+  it("omits heuristicCooldownMs when real RetryInfo is present", () => {
+    const parsed = executor.parseError(makeResponse(429), realGoogle429);
+    expect(parsed.resetsAtMs).toBeGreaterThan(Date.now() + 4000 * 1000);
+    expect(parsed.heuristicCooldownMs).toBeUndefined();
+  });
 });
