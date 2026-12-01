@@ -38,24 +38,33 @@ const CREDITS_EXHAUSTED_KEYWORDS = [
   "minimumcreditamountforusage",
   "minimum credit amount for usage",
   "minimum credit",
-  "resource has been exhausted",
 ];
 
 const SHORT_COOLDOWN_MS = 5 * 60 * 1000;
 const FULL_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const INSTANT_RETRY_THRESHOLD_MS = 3 * 1000;
 
+export function isCreditsExhaustedMessage(errorMessage) {
+  const lower = (errorMessage || "").toLowerCase();
+  for (const kw of CREDITS_EXHAUSTED_KEYWORDS) if (lower.includes(kw)) return true;
+  return false;
+}
+
 export function classify429(errorMessage) {
   const lower = (errorMessage || "").toLowerCase();
   for (const kw of QUOTA_EXHAUSTED_KEYWORDS) if (lower.includes(kw)) return "quota_exhausted";
-  for (const kw of CREDITS_EXHAUSTED_KEYWORDS) if (lower.includes(kw)) return "quota_exhausted";
+  if (isCreditsExhaustedMessage(lower)) return "quota_exhausted";
 
   if (
     lower.includes("per minute") ||
     lower.includes("rpm") ||
     lower.includes("rate limit") ||
     lower.includes("rate_limit") ||
-    lower.includes("too many requests")
+    lower.includes("too many requests") ||
+    // Generic gRPC RESOURCE_EXHAUSTED default ("Resource has been exhausted
+    // (e.g. check quota).") carries no proof of daily/credits exhaustion; treat
+    // as a rate-limit signal unless a more specific quota/credits keyword matched above.
+    lower.includes("resource has been exhausted")
   ) {
     return "rate_limited";
   }

@@ -464,22 +464,37 @@ export class AntigravityExecutor extends BaseExecutor {
     }
     const message = errorJson?.error?.message || errorJson?.message || bodyText || "";
 
+    // Only emit resetsAtMs when Google sent a real upstream reset duration
+    // (RetryInfo.retryDelay or explicit message duration like "Resets in 2h").
+    // Leaving resetsAtMs null when upstream omitted a reset allows HTTP
+    // Retry-After headers to win in parseUpstreamError and prevents synthetic
+    // heuristics from bypassing TPM daily-quota disambiguation.
+    if (retryMs) {
+      return {
+        status: response.status,
+        message,
+        resetsAtMs: Date.now() + retryMs,
+      };
+    }
+
     // 0.5.29 — classify the 429 and let the decision engine recommend a
-    // cooldown when Google didn't send a retryDelay. Only applied when the
-    // classification has an actionable category (quota_exhausted, rate_limited,
-    // soft_rate_limit) — "unknown" stays null so the default short-cooldown
-    // path runs instead of overriding with a misleading 5s default.
-    if (!retryMs && response.status === HTTP_STATUS.RATE_LIMITED) {
+    // heuristic cooldown when Google didn't send a retryDelay. Returned as
+    // heuristicCooldownMs (not resetsAtMs) so markAccountUnavailable treats it
+    // as a fallback guess rather than a precise upstream reset timestamp.
+    // "unknown" stays omitted so the default exponential-backoff path runs.
+    let heuristicCooldownMs = null;
+    if (response.status === HTTP_STATUS.RATE_LIMITED) {
       const category = classify429(message);
       if (category !== "unknown") {
         const decision = decide429(category, null);
-        if (decision.retryAfterMs) retryMs = decision.retryAfterMs;
+        if (decision.retryAfterMs) heuristicCooldownMs = decision.retryAfterMs;
       }
     }
     return {
       status: response.status,
       message,
-      resetsAtMs: retryMs ? Date.now() + retryMs : null,
+      resetsAtMs: null,
+      ...(heuristicCooldownMs ? { heuristicCooldownMs } : {}),
     };
   }
 

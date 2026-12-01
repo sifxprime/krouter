@@ -580,7 +580,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Provider returned error
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+    const { statusCode, message, resetsAtMs, heuristicCooldownMs } = await parseUpstreamError(providerResponse, executor);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -616,7 +616,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         log?.info?.("EMERGENCY", `${provider}/${model} → ${decision.reason}`);
       }
     }
-    return createErrorResult(statusCode, errMsg, resetsAtMs, emergencyFallback ? { emergencyFallback } : {});
+    const errorExtras = {
+      ...(emergencyFallback ? { emergencyFallback } : {}),
+      ...(heuristicCooldownMs ? { heuristicCooldownMs } : {}),
+    };
+    return createErrorResult(statusCode, errMsg, resetsAtMs, errorExtras);
   }
 
   // Success — release the semaphore slot before the downstream handler
