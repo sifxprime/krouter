@@ -5,6 +5,7 @@ import { describe, expect, it, beforeEach } from "vitest";
 import {
   convertUsageToModelQuotas,
   isAccountAboveThreshold,
+  isModelServedByAccount,
   scoreModelForCombo,
   bestScoreForProviderModel,
   invalidateQuotaCache,
@@ -142,5 +143,18 @@ describe("invalidateQuotaCache", () => {
     invalidateQuotaCache("antigravity", "acct-A");
     // After invalidate → fail-open until next fetch
     expect(isAccountAboveThreshold("antigravity", "acct-A", "gemini-3-flash", 50)).toBe(true);
+  });
+
+  it("preserves served model list when quota numbers are invalidated", () => {
+    _setQuotaCacheEntry(
+      "antigravity",
+      "acct-A",
+      { "gemini-3-flash": { remainingPercentage: 10, resetAt: null, limitReached: false } },
+      ["gemini-4-hydrogen-high", "gemini-4-neon-disabled"],
+    );
+    invalidateQuotaCache("antigravity", "acct-A");
+    expect(isAccountAboveThreshold("antigravity", "acct-A", "gemini-3-flash", 50)).toBe(true);
+    expect(isModelServedByAccount("antigravity", "acct-A", "gemini-4-neon-high")).toBe(false);
+    expect(isModelServedByAccount("antigravity", "acct-A", "gemini-4-hydrogen-high")).toBe(true);
   });
 });

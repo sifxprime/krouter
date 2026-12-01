@@ -23,9 +23,15 @@ import { PROVIDER_MODELS } from "../config/providerModels.js";
 const DEFAULT_MIN_REMAINING_PERCENT = 2;
 const CACHE_TTL_MS = 60 * 1000; // 60s, same as OmniRoute's CACHE_TTL_MS
 const CACHE_MAX_STALE_MS = 5 * 60 * 1000; // 5min — used by background refresh
+const SERVED_MAX_STALE_MS = 60 * 60 * 1000; // 60min — plan model rosters rarely change and survive quota invalidation
 
-// In-memory cache: key = `${provider}::${connectionId}` → { quota, fetchedAt }
+// In-memory quota cache: key = `${provider}::${connectionId}` → { byModel, fetchedAt }
 const cache = new Map();
+
+// Separate per-account served-model cache: key = `${provider}::${connectionId}` → { served, fetchedAt }
+// Kept outside `cache` so invalidateQuotaCache() after a 429/503 clears stale
+// quota percentages without wiping plan capabilities (which would fail open).
+const servedCache = new Map();
 
 // In-flight requests (dedupe) to avoid stampeding the upstream usage API
 const inFlight = new Map();
@@ -44,6 +50,10 @@ function isCacheFresh(entry) {
 
 function isCacheUsable(entry) {
   return entry && nowMs() - entry.fetchedAt < CACHE_MAX_STALE_MS;
+}
+
+function isServedUsable(entry) {
+  return entry && nowMs() - entry.fetchedAt < SERVED_MAX_STALE_MS;
 }
 
 // Reshape getUsageForProvider() output into the per-model preflight contract.
@@ -97,8 +107,12 @@ async function fetchAndCache(provider, connectionId, connection) {
       const served = Array.isArray(usage?.servedModels) && usage.servedModels.length > 0
         ? new Set(usage.servedModels)
         : null;
+      const now = nowMs();
       if (byModel || served) {
-        cache.set(key, { byModel: byModel || {}, served, fetchedAt: nowMs() });
+        cache.set(key, { byModel: byModel || {}, fetchedAt: now });
+      }
+      if (served) {
+        servedCache.set(key, { served, fetchedAt: now });
       }
       return byModel;
     } catch {
@@ -134,23 +148,27 @@ export function isAccountAboveThreshold(provider, connectionId, model, threshold
 // unknown (cold cache, stale cache, usage API error, non-Antigravity provider).
 // `model` may be a catalog id or a wire id; the catalog's upstreamModelId is also tried.
 export function isModelServedByAccount(provider, connectionId, model) {
-  const entry = cache.get(cacheKey(provider, connectionId));
-  if (!entry || !isCacheUsable(entry) || !entry.served || !model) return true;
+  const entry = servedCache.get(cacheKey(provider, connectionId));
+  if (!entry || !isServedUsable(entry) || !entry.served || !model) return true;
   if (entry.served.has(model)) return true;
   const catalogEntry = (PROVIDER_MODELS.ag || []).find((m) => m.id === model);
   return !!catalogEntry?.upstreamModelId && entry.served.has(catalogEntry.upstreamModelId);
 }
 
-// Family fallback for ids Google serves but never lists (e.g. `gemini-4-neon-high`
-// while the list only has `gemini-4-argon-*`). Returns false only when the account
-// serves no enabled model in the requested model's family (first two dash segments,
-// ignoring `-disabled` placeholders). Fails open when the served set is unknown.
+// Sub-family fallback for unlisted variants of a known model (e.g. a tier Google
+// serves without listing its exact suffix while listing sibling tiers like
+// `gemini-4-neon-low`/`medium`). Scoped to the first three dash segments (e.g.
+// `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-4-neon`) so distinct codenames
+// in the same generation (`gemini-4-*`) never cross-contaminate: an account with
+// `gemini-4-argon-disabled` is not excluded from `gemini-4-hydrogen-high`.
+// Ignores `-disabled` placeholders and fails open when the served set is unknown.
 export function isModelFamilyServedByAccount(provider, connectionId, model) {
-  const entry = cache.get(cacheKey(provider, connectionId));
-  if (!entry || !isCacheUsable(entry) || !entry.served || !model) return true;
-  const family = model.split("-").slice(0, 2).join("-") + "-";
+  const entry = servedCache.get(cacheKey(provider, connectionId));
+  if (!entry || !isServedUsable(entry) || !entry.served || !model) return true;
+  const family = model.split("-").slice(0, 3).join("-");
+  const prefix = `${family}-`;
   for (const id of entry.served) {
-    if (id.startsWith(family) && !id.endsWith("-disabled")) return true;
+    if ((id === family || id.startsWith(prefix)) && !id.endsWith("-disabled")) return true;
   }
   return false;
 }
@@ -235,21 +253,24 @@ export function warmQuotaCache(connections) {
   }
 }
 
-// Await the first quota/served-model fetch for accounts with no usable cache entry,
-// so the very first request after a restart is already routed by plan. Later
-// requests are served from cache; refresh stays in the background.
+// Await the first served-model fetch for Antigravity accounts with no usable
+// plan-model cache, so the very first request after a restart (or for an
+// account that was locked/excluded) is already routed by plan. Quota percentages
+// continue refreshing in the background via warmQuotaCache.
 export async function ensureQuotaCache(connections) {
   if (!Array.isArray(connections)) return;
   const pending = [];
   for (const c of connections) {
     if (!c?.id || c.provider !== "antigravity") continue;
-    if (isCacheUsable(cache.get(cacheKey(c.provider, c.id)))) continue;
+    if (isServedUsable(servedCache.get(cacheKey(c.provider, c.id)))) continue;
     pending.push(fetchAndCache(c.provider, c.id, c).catch(() => null));
   }
   await Promise.all(pending);
 }
 
-// Force-invalidate after a 429 — next preflight gets fresh numbers
+// Force-invalidate quota percentages after a 429/503 — next preflight gets fresh
+// numbers. Preserves `servedCache` (plan model lists) so a transient error on
+// one model never wipes plan capabilities and causes fail-open 404 leaks.
 export function invalidateQuotaCache(provider, connectionId) {
   cache.delete(cacheKey(provider, connectionId));
 }
@@ -257,10 +278,18 @@ export function invalidateQuotaCache(provider, connectionId) {
 // For tests
 export function clearQuotaCache() {
   cache.clear();
+  servedCache.clear();
   inFlight.clear();
 }
 export function _setQuotaCacheEntry(provider, connectionId, byModel, served = null) {
-  cache.set(cacheKey(provider, connectionId), { byModel, served: served ? new Set(served) : null, fetchedAt: nowMs() });
+  const key = cacheKey(provider, connectionId);
+  const now = nowMs();
+  cache.set(key, { byModel, fetchedAt: now });
+  if (served) {
+    servedCache.set(key, { served: new Set(served), fetchedAt: now });
+  } else {
+    servedCache.delete(key);
+  }
 }
 
 // 0.5.33 — quota tracker hardening (Tier 3.C)

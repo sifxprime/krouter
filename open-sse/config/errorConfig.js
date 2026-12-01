@@ -123,6 +123,13 @@ export const ERROR_RULES = [
   { text: "monthly_request_count",     cooldownMs: COOLDOWN.monthly, accountLock: true },
   { text: "reached the limit",         cooldownMs: COOLDOWN.monthly, accountLock: true },
   { text: "servicequotaexceeded",      cooldownMs: COOLDOWN.monthly, accountLock: true },
+  // Antigravity returns 404 "Requested entity was not found." (status NOT_FOUND)
+  // when THIS account's plan (e.g. free/AI Pro vs AI Ultra) cannot access a model
+  // that another account in the pool serves (e.g. gemini-4-neon-high). Lock that
+  // model on this account for 30min and fall back to the next Antigravity account
+  // instead of aborting the request immediately.
+  { provider: "antigravity", text: "requested entity was not found", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
+  { provider: "antigravity", text: "not_found",                      cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
   // Deterministic upstream "model deleted/renamed" errors. Google/Anthropic both
   // return 404 NOT_FOUND when the model id no longer exists. Retrying through
   // other accounts is guaranteed to fail the same way — burn no further accounts,

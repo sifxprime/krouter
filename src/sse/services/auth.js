@@ -239,12 +239,14 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       return await buildUnavailableResult(providerId, provider, excludeSet, model, options.bypassModelLock);
     }
 
-    // Warm the quota cache for all this provider's connections so the
-    // synchronous threshold check below has fresh data on subsequent requests.
-    // Fire-and-forget — first request after restart still proceeds without
-    // gating (we fail open when cache is cold).
-    warmQuotaCache(connections);
-    await ensureQuotaCache(connections);
+    // Warm the quota and served-model caches for the FULL provider pool
+    // (including locked/excluded accounts), not just the unlocked subset, so
+    // plan-model filtering below sees every account's served set.
+    const pool = model
+      ? await getCachedConnections(providerId, new Set(), null, true)
+      : connections;
+    warmQuotaCache(pool);
+    await ensureQuotaCache(pool);
 
     // Filter out model-locked and excluded connections.
     // bypassModelLock=true is used by "Test Connection" flows — we want to actually
@@ -270,7 +272,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     });
     // Skip accounts whose plan does not serve the model (learned from each account's
     // own model list). Exact match first; otherwise "serves any enabled model of the
-    // same family", because Google serves some ids it never lists.
+    // same sub-family" (first 3 dash segments), because Google serves some variants
+    // it never lists explicitly.
     // If NO account in the whole pool (ignoring locks and the retry exclude list)
     // serves the model, keep everyone and let upstream answer. If some account does
     // serve it, never route to one that does not: a busy or locked serving account
@@ -278,13 +281,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     if (model) {
       const servesModel = c => isModelServedByAccount(c.provider, c.id, requestedModel);
       const servesFamily = c => isModelFamilyServedByAccount(c.provider, c.id, requestedModel);
-      const pool = await getCachedConnections(providerId, new Set(), null, true);
-      const pickServing = list => {
-        const exact = list.filter(servesModel);
-        return exact.length > 0 ? exact : list.filter(servesFamily);
-      };
-      if (pickServing(pool).length > 0) {
-        const serving = pickServing(availableConnections);
+      const match = pool.some(servesModel)
+        ? servesModel
+        : (pool.some(servesFamily) ? servesFamily : null);
+      if (match) {
+        const serving = availableConnections.filter(match);
         if (serving.length < availableConnections.length) {
           log.debug("AUTH", `${provider} | skipped ${availableConnections.length - serving.length} account(s) whose plan does not serve ${requestedModel}`);
           availableConnections.splice(0, availableConnections.length, ...serving);

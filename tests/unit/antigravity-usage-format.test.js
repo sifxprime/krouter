@@ -104,4 +104,46 @@ describe("getAntigravityUsage — percentage format (0.5.25)", () => {
     });
     expect(usage.quotas["gemini-3-flash"].resetAt).toBe("2026-06-22T20:00:00.000Z");
   });
+
+  it("queries daily-cloudcode-pa first and falls back to cloudcode-pa on non-auth failure", async () => {
+    // Default happy path hits daily-cloudcode-pa once
+    const usage = await getUsageForProvider({
+      provider: "antigravity",
+      accessToken: "fake-token",
+      providerSpecificData: {},
+      projectId: "proj-1",
+    });
+    expect(proxyFetchMock.mock.calls[1][0]).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels");
+    expect(usage.servedModels).toContain("gemini-3-flash");
+
+    // 503 on daily-cloudcode-pa falls back to cloudcode-pa
+    proxyFetchMock.mockReset();
+    proxyFetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ cloudaicompanionProject: "proj-1" }), { status: 200 }))
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(makeAntigravityUsageResponse());
+    const fallbackUsage = await getUsageForProvider({
+      provider: "antigravity",
+      accessToken: "fake-token",
+      providerSpecificData: {},
+      projectId: "proj-1",
+    });
+    expect(proxyFetchMock.mock.calls[1][0]).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels");
+    expect(proxyFetchMock.mock.calls[2][0]).toBe("https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels");
+    expect(fallbackUsage.servedModels).toContain("gemini-3-flash");
+
+    // 401 on daily-cloudcode-pa does NOT retry cloudcode-pa
+    proxyFetchMock.mockReset();
+    proxyFetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ cloudaicompanionProject: "proj-1" }), { status: 200 }))
+      .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }));
+    const authErrUsage = await getUsageForProvider({
+      provider: "antigravity",
+      accessToken: "fake-token",
+      providerSpecificData: {},
+      projectId: "proj-1",
+    });
+    expect(proxyFetchMock).toHaveBeenCalledTimes(2);
+    expect(authErrUsage.message).toMatch(/authentication expired/i);
+  });
 });
