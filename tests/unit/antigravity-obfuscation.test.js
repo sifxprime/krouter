@@ -3,6 +3,7 @@ import { describe, expect, it, beforeEach } from "vitest";
 import {
   obfuscateSensitiveWords,
   obfuscateBodyStrings,
+  obfuscateGeminiContents,
   setAntigravitySensitiveWords,
   getAntigravitySensitiveWords,
 } from "../../open-sse/services/antigravityObfuscation.js";
@@ -54,6 +55,22 @@ describe("obfuscateSensitiveWords", () => {
     expect(obfuscateSensitiveWords(undefined)).toBeUndefined();
     expect(obfuscateSensitiveWords(123)).toBe(123);
   });
+
+  it("respects word boundaries and does not corrupt substrings or identifiers", () => {
+    setAntigravitySensitiveWords([]);
+    expect(obfuscateSensitiveWords("decline incline recline")).toBe("decline incline recline");
+    expect(obfuscateSensitiveWords("raider precursor cursor_id get_cursor")).toBe(
+      "raider precursor cursor_id get_cursor"
+    );
+  });
+
+  it("does not inject ZWJ into file paths", () => {
+    setAntigravitySensitiveWords([]);
+    expect(obfuscateSensitiveWords("/home/saren/projects/krouter/open-sse")).toBe(
+      "/home/saren/projects/krouter/open-sse"
+    );
+    expect(obfuscateSensitiveWords("C:\\Users\\cursor\\app")).toBe("C:\\Users\\cursor\\app");
+  });
 });
 
 describe("obfuscateBodyStrings — recursive walk", () => {
@@ -88,5 +105,86 @@ describe("obfuscateBodyStrings — recursive walk", () => {
     expect(obfuscateBodyStrings(42)).toBe(42);
     expect(obfuscateBodyStrings(null)).toBe(null);
     expect(obfuscateBodyStrings(true)).toBe(true);
+  });
+
+  it("never mutates base64 thought signatures even when they contain sensitive substrings", () => {
+    setAntigravitySensitiveWords([]);
+    const sig = "4PbNOfc+HEcLInegZMqNiMClJ";
+    const body = {
+      contents: [
+        {
+          role: "model",
+          parts: [
+            { text: "Using cline here", thoughtSignature: sig },
+            { text: "snake", thought_signature: sig },
+            { text: "legacy", signature: sig },
+          ],
+        },
+      ],
+    };
+    const out = obfuscateBodyStrings(body);
+    expect(out.contents[0].parts[0].text).toBe(`Using c${ZWJ}line here`);
+    expect(out.contents[0].parts[0].thoughtSignature).toBe(sig);
+    expect(out.contents[0].parts[1].thought_signature).toBe(sig);
+    expect(out.contents[0].parts[2].signature).toBe(sig);
+  });
+
+  it("skips structured protocol subtrees like functionCall, functionResponse, and fileData", () => {
+    setAntigravitySensitiveWords([]);
+    const body = {
+      functionCall: { id: "cursor", name: "cursor", args: { query: "use cline" } },
+      functionResponse: { id: "cline", name: "cursor", response: { output: "cursor" } },
+      fileData: { fileUri: "https://example.com/cursor", mimeType: "text/plain" },
+      text: "Using cursor here",
+    };
+    const out = obfuscateBodyStrings(body);
+    expect(out.functionCall).toEqual(body.functionCall);
+    expect(out.functionResponse).toEqual(body.functionResponse);
+    expect(out.fileData).toEqual(body.fileData);
+    expect(out.text).toBe(`Using c${ZWJ}ursor here`);
+  });
+});
+
+describe("obfuscateGeminiContents — allowlist part.text", () => {
+  beforeEach(() => setAntigravitySensitiveWords([]));
+
+  it("only obfuscates standalone words in part.text and leaves all other fields untouched", () => {
+    const sig = "4PbNOfc+HEcLInegZMqNiMClJ";
+    const contents = [
+      {
+        role: "user",
+        parts: [
+          { text: "Using cursor in /home/saren/projects/krouter to decline bugs" },
+          { fileData: { fileUri: "gs://bucket/cursor", mimeType: "text/plain" } },
+        ],
+      },
+      {
+        role: "model",
+        parts: [
+          {
+            text: "Checking cline",
+            thoughtSignature: sig,
+            unknownOpaqueField: "cursor cline aider",
+          },
+          {
+            functionCall: { id: "call_cursor", name: "cursor", args: { path: "cline" } },
+            thoughtSignature: sig,
+          },
+        ],
+      },
+    ];
+    const out = obfuscateGeminiContents(contents);
+    expect(out[0].parts[0].text).toBe(
+      `Using c${ZWJ}ursor in /home/saren/projects/krouter to decline bugs`
+    );
+    expect(out[0].parts[1]).toBe(contents[0].parts[1]);
+    expect(out[1].parts[0].text).toBe(`Checking c${ZWJ}line`);
+    expect(out[1].parts[0].thoughtSignature).toBe(sig);
+    expect(out[1].parts[0].unknownOpaqueField).toBe("cursor cline aider");
+    expect(out[1].parts[1]).toBe(contents[1].parts[1]);
+    // Never mutates input
+    expect(contents[0].parts[0].text).toBe(
+      "Using cursor in /home/saren/projects/krouter to decline bugs"
+    );
   });
 });

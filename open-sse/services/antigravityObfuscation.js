@@ -52,7 +52,10 @@ function getObfuscationRegex(word) {
   let regex = _regexCache.get(word);
   if (!regex) {
     if (_regexCache.size > 2000) _regexCache.clear();
-    regex = new RegExp(escapeRegex(word), "gi");
+    const escaped = escapeRegex(word);
+    const lead = /^\w/.test(word) ? "(?<![\\w/\\\\])" : "";
+    const trail = /\w$/.test(word) ? "(?![\\w/\\\\])" : "";
+    regex = new RegExp(`${lead}${escaped}${trail}`, "gi");
     _regexCache.set(word, regex);
   }
   return regex;
@@ -83,14 +86,34 @@ export function obfuscateSensitiveWords(text) {
 // 400'd. Took 6 versions to track down because the corruption is invisible
 // in any text dump (ZWJ is zero-width).
 const BINARY_DATA_FIELDS = new Set([
-  "data",          // Gemini parts[].inlineData.data — raw base64 image/audio
-  "inline_data",   // OpenAI compatibility alias
-  "inlineData",    // some clients send the camelCase wrapper as a string
-  "bytes",         // Anthropic image content blocks
-  "base64",        // generic
-  "b64_json",      // OpenAI image gen response shape (echoed back in history)
-  "image",         // raw base64 image
-  "url",           // OpenAI / Claude image_url.url fields. Do not inject ZWJ into URLs or they 404
+  "data",              // Gemini parts[].inlineData.data — raw base64 image/audio
+  "inline_data",       // OpenAI compatibility alias
+  "inlineData",        // Gemini inlineData object or raw string
+  "file_data",         // Gemini snake_case fileData object
+  "fileData",          // Gemini camelCase fileData object
+  "file_uri",          // Gemini snake_case fileData.file_uri
+  "fileUri",           // Gemini camelCase fileData.fileUri
+  "mime_type",         // MIME type metadata
+  "mimeType",          // MIME type metadata
+  "bytes",             // Anthropic image content blocks
+  "base64",            // generic
+  "b64_json",          // OpenAI image gen response shape (echoed back in history)
+  "image",             // raw base64 image
+  "url",               // OpenAI / Claude image_url.url fields. Do not inject ZWJ into URLs or they 404
+  "uri",               // generic URI fields
+  "thoughtSignature",  // Gemini camelCase opaque base64 thought signature
+  "thought_signature", // Gemini snake_case opaque base64 thought signature
+  "signature",         // Anthropic thinking signature / legacy Gemini thought signature
+  "functionCall",      // Gemini tool calls (name, id, args) must never be mutated
+  "function_call",     // snake_case tool calls
+  "functionResponse",  // Gemini tool responses (name, id, response) must never be mutated
+  "function_response", // snake_case tool responses
+  "executableCode",    // Gemini code execution blocks
+  "executable_code",   // snake_case code execution blocks
+  "codeExecutionResult",   // Gemini code execution output
+  "code_execution_result", // snake_case code execution output
+  "id",                // tool call / message identifiers
+  "name",              // tool / function names
 ]);
 
 function isLikelyDataUrl(s) {
@@ -107,8 +130,8 @@ function isLikelyDataUrl(s) {
 // clients embed the whole data URL inside `image_url.url` or `content.text`.
 export function obfuscateBodyStrings(body, maxDepth = 8, parentKey = null) {
   if (maxDepth <= 0) return body;
+  if (parentKey && BINARY_DATA_FIELDS.has(parentKey)) return body;
   if (typeof body === "string") {
-    if (parentKey && BINARY_DATA_FIELDS.has(parentKey)) return body;
     if (isLikelyDataUrl(body)) return body;
     return obfuscateSensitiveWords(body);
   }
@@ -123,4 +146,28 @@ export function obfuscateBodyStrings(body, maxDepth = 8, parentKey = null) {
     return out;
   }
   return body;
+}
+
+/**
+ * Allowlist walker for Gemini `contents` arrays.
+ * Only obfuscates `part.text` strings (skipping data URLs); leaves all
+ * structured/opaque fields (`thoughtSignature`, `functionCall`,
+ * `functionResponse`, `inlineData`, `fileData`, and any future fields)
+ * completely untouched. Never mutates the input.
+ */
+export function obfuscateGeminiContents(contents) {
+  if (!Array.isArray(contents)) return contents;
+  return contents.map(turn => {
+    if (!turn || typeof turn !== "object" || !Array.isArray(turn.parts)) return turn;
+    let partsChanged = false;
+    const parts = turn.parts.map(part => {
+      if (!part || typeof part !== "object" || typeof part.text !== "string") return part;
+      if (isLikelyDataUrl(part.text)) return part;
+      const nextText = obfuscateSensitiveWords(part.text);
+      if (nextText === part.text) return part;
+      partsChanged = true;
+      return { ...part, text: nextText };
+    });
+    return partsChanged ? { ...turn, parts } : turn;
+  });
 }
