@@ -16,7 +16,7 @@ import {
 import { scrubProxyAndFingerprintHeaders } from "../services/antigravityHeaderScrub.js";
 import { applyFingerprint } from "../services/fingerprintRotator.js";
 import { generateSessionId as generateUserSessionId, touchSession } from "../services/sessionManager.js";
-import { obfuscateBodyStrings } from "../services/antigravityObfuscation.js";
+import { obfuscateGeminiContents } from "../services/antigravityObfuscation.js";
 import { classify429, decide429, recordCreditsFailure } from "../services/antigravity429Engine.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
@@ -281,7 +281,7 @@ export class AntigravityExecutor extends BaseExecutor {
     // so Google's backend can't grep for "claude-code" / "cursor" etc. in
     // logs. Visually identical (zero-width joiners), byte-different.
     if (transformedRequest.contents) {
-      transformedRequest.contents = obfuscateBodyStrings(transformedRequest.contents);
+      transformedRequest.contents = obfuscateGeminiContents(transformedRequest.contents);
     }
 
 
