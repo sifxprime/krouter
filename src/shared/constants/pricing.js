@@ -341,11 +341,27 @@ export function formatCost(cost) {
 export function calculateCostFromTokens(tokens, pricing) {
   if (!tokens || !pricing) return 0;
 
+  const toPos = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+
   let cost = 0;
 
-  const inputTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
-  const cachedTokens = tokens.cached_tokens || tokens.cache_read_input_tokens || 0;
-  const nonCachedInput = Math.max(0, inputTokens - cachedTokens);
+  const cachedTokens = toPos(tokens.cached_tokens) || toPos(tokens.cache_read_input_tokens);
+  const cacheCreationTokens = toPos(tokens.cache_creation_input_tokens);
+  const hasPromptTokens = tokens.prompt_tokens !== undefined && tokens.prompt_tokens !== null;
+  // Canonical prompt_tokens is cache-inclusive (uncached + cache_read + cache_creation).
+  // Raw Anthropic usage ({ input_tokens, cache_read_input_tokens, ... }) without prompt_tokens
+  // has cache-exclusive input_tokens.
+  const isRawAnthropicInput =
+    !hasPromptTokens &&
+    tokens.input_tokens !== undefined &&
+    (tokens.cache_read_input_tokens !== undefined || tokens.cache_creation_input_tokens !== undefined);
+  const inputTokens = toPos(hasPromptTokens ? tokens.prompt_tokens : tokens.input_tokens);
+  const nonCachedInput = isRawAnthropicInput
+    ? inputTokens
+    : Math.max(0, inputTokens - cachedTokens - cacheCreationTokens);
 
   cost += nonCachedInput * (pricing.input / 1000000);
 
@@ -353,17 +369,21 @@ export function calculateCostFromTokens(tokens, pricing) {
     cost += cachedTokens * ((pricing.cached || pricing.input) / 1000000);
   }
 
-  const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (pricing.output / 1000000);
-
-  const reasoningTokens = tokens.reasoning_tokens || 0;
-  if (reasoningTokens > 0) {
-    cost += reasoningTokens * ((pricing.reasoning || pricing.output) / 1000000);
-  }
-
-  const cacheCreationTokens = tokens.cache_creation_input_tokens || 0;
   if (cacheCreationTokens > 0) {
     cost += cacheCreationTokens * ((pricing.cache_creation || pricing.input) / 1000000);
+  }
+
+  // Canonical completion_tokens / output_tokens is reasoning-inclusive.
+  // Subtract reasoning_tokens so they are billed once at the reasoning rate, not twice.
+  const hasCompletionTokens = tokens.completion_tokens !== undefined && tokens.completion_tokens !== null;
+  const outputTokens = toPos(hasCompletionTokens ? tokens.completion_tokens : tokens.output_tokens);
+  const reasoningTokens = toPos(tokens.reasoning_tokens);
+  const nonReasoningOutput = Math.max(0, outputTokens - reasoningTokens);
+
+  cost += nonReasoningOutput * (pricing.output / 1000000);
+
+  if (reasoningTokens > 0) {
+    cost += reasoningTokens * ((pricing.reasoning || pricing.output) / 1000000);
   }
 
   return cost;

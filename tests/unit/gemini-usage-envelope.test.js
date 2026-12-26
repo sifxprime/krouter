@@ -6,14 +6,15 @@ describe("0.5.140 Gemini usage extraction (both envelope shapes)", () => {
   const meta = { promptTokenCount: 1200, candidatesTokenCount: 50, cachedContentTokenCount: 900, thoughtsTokenCount: 30 };
 
   it("reads a bare usageMetadata payload", () => {
+    // completion_tokens is canonical reasoning-inclusive: candidatesTokenCount (50) + thoughtsTokenCount (30)
     expect(extractUsageFromResponse({ usageMetadata: meta })).toEqual({
-      prompt_tokens: 1200, completion_tokens: 50, cached_tokens: 900, reasoning_tokens: 30,
+      prompt_tokens: 1200, completion_tokens: 80, cached_tokens: 900, reasoning_tokens: 30,
     });
   });
 
   it("reads the WRAPPED { response: { usageMetadata } } payload (Antigravity)", () => {
     expect(extractUsageFromResponse({ response: { usageMetadata: meta } })).toEqual({
-      prompt_tokens: 1200, completion_tokens: 50, cached_tokens: 900, reasoning_tokens: 30,
+      prompt_tokens: 1200, completion_tokens: 80, cached_tokens: 900, reasoning_tokens: 30,
     });
   });
 
