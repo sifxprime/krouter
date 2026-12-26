@@ -7,7 +7,7 @@
 //   2. bindConversationConnection + getStickyConnection — round-trip and TTL
 //   3. prepareClaudeRequest(..., preserveCacheControl=true) — cache_control
 //      markers survive byte-for-byte when the flag is set
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   generateSessionId,
@@ -16,6 +16,9 @@ import {
   getStickyConnection,
   getStickyBindingInfo,
   clearStickyConnection,
+  getStickyBindingCount,
+  sweepFingerprintBindings,
+  MAX_FINGERPRINT_BINDINGS,
 } from "../../open-sse/services/sessionManager.js";
 import {
   PROVIDER_DEFAULT_STICKY_LIMIT,
@@ -288,6 +291,42 @@ describe("sticky connection binding", () => {
   it("getStickyConnection returns null for null / undefined input", () => {
     expect(getStickyConnection(null)).toBeNull();
     expect(getStickyConnection(undefined)).toBeNull();
+  });
+
+  it("sweepFingerprintBindings evicts expired entries and enforces LRU cap by lastUsed", () => {
+    const keys = [];
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      // Seed 5 bindings at staggered timestamps
+      for (let i = 0; i < 5; i++) {
+        const key = `test-sweep-fp-${i}`;
+        keys.push(key);
+        nowSpy.mockReturnValue(baseNow + i * 1000);
+        bindConversationConnection(key, `conn-${i}`);
+      }
+      // Refresh fp-0 so it becomes the most recently used entry
+      nowSpy.mockReturnValue(baseNow + 10_000);
+      expect(getStickyConnection("test-sweep-fp-0")).toBe("conn-0");
+
+      // LRU cap of 3 should evict the 2 oldest (fp-1, fp-2) and keep fp-0, fp-3, fp-4
+      const lruEvicted = sweepFingerprintBindings(baseNow + 10_000, 3);
+      expect(lruEvicted).toBeGreaterThanOrEqual(2);
+      expect(getStickyBindingCount()).toBeLessThanOrEqual(3);
+      expect(getStickyConnection("test-sweep-fp-1")).toBeNull();
+      expect(getStickyConnection("test-sweep-fp-2")).toBeNull();
+      expect(getStickyConnection("test-sweep-fp-0")).toBe("conn-0");
+      expect(getStickyConnection("test-sweep-fp-3")).toBe("conn-3");
+      expect(getStickyConnection("test-sweep-fp-4")).toBe("conn-4");
+
+      // Advance past SESSION_TTL_MS (15m) -> TTL sweep removes remaining stale entries
+      const expiredEvicted = sweepFingerprintBindings(baseNow + 10_000 + 16 * 60 * 1000, MAX_FINGERPRINT_BINDINGS);
+      expect(expiredEvicted).toBeGreaterThanOrEqual(3);
+      expect(getStickyBindingCount()).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+      for (const k of keys) clearStickyConnection(k);
+    }
   });
 });
 

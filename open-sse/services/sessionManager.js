@@ -19,9 +19,33 @@ import { createHash } from "node:crypto";
 
 const sessions = new Map(); // sessionId -> { createdAt, lastActive, requestCount, connectionId, lastToolFinishAt? }
 const activeSessionsByKey = new Map(); // apiKeyId -> Set<sessionId>
+const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
 
 const MAX_SESSIONS = 200;
+export const MAX_FINGERPRINT_BINDINGS = 2000;
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 min
+
+// Sweep expired conversation fingerprint bindings and enforce an LRU cap so
+// unique one-shot requests cannot accumulate unboundedly in RAM.
+export function sweepFingerprintBindings(now = Date.now(), maxEntries = MAX_FINGERPRINT_BINDINGS) {
+  let evicted = 0;
+  for (const [fp, entry] of fingerprintBindings) {
+    if (now - entry.lastUsed > SESSION_TTL_MS) {
+      fingerprintBindings.delete(fp);
+      evicted++;
+    }
+  }
+  const cap = Number.isFinite(maxEntries) && maxEntries >= 0 ? maxEntries : MAX_FINGERPRINT_BINDINGS;
+  if (fingerprintBindings.size > cap) {
+    const excess = fingerprintBindings.size - cap;
+    const byAge = [...fingerprintBindings.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    for (let i = 0; i < excess; i++) {
+      fingerprintBindings.delete(byAge[i][0]);
+      evicted++;
+    }
+  }
+  return evicted;
+}
 
 // Background cleanup of expired sessions + LRU cap. Safe under unref so
 // the process can exit normally if everything else is idle.
@@ -43,6 +67,7 @@ const _cleanupTimer = setInterval(() => {
     sessions.delete(oldest);
     for (const set of activeSessionsByKey.values()) set.delete(oldest);
   }
+  sweepFingerprintBindings(now);
 }, 60_000);
 _cleanupTimer.unref?.();
 
@@ -251,9 +276,8 @@ export function getSessionConnection(sessionId) {
 // account-AGNOSTIC fingerprint so the auth picker can ask "which account did
 // this conversation use last time?" BEFORE picking the next one.
 //
-// Bound entries expire on the same SESSION_TTL_MS clock as the session pool.
-
-const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
+// Bound entries expire on the same SESSION_TTL_MS clock as the session pool
+// and are periodically swept + LRU-capped by _cleanupTimer.
 
 // Same shape inputs as generateSessionId, but never includes connectionId in
 // the hash so multi-account conversations get a single stable fingerprint.
