@@ -20,6 +20,18 @@ export function extractRequestConfig(body, stream) {
   return config;
 }
 
+function toPositiveTokenCount(value) {
+  if (value === undefined || value === null) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function toNonNegativeTokenCount(value) {
+  if (value === undefined || value === null) return 0;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 export function extractUsageFromResponse(responseBody) {
   if (!responseBody || typeof responseBody !== "object") return null;
 
@@ -28,24 +40,47 @@ export function extractUsageFromResponse(responseBody) {
   // also lands here. Its prompt count is cache-INCLUSIVE and the cache figure rides
   // in input_tokens_details, so surface it as cached_tokens -- otherwise every
   // /v1/responses and codex request reports zero cache read.
+  // Raw Anthropic bodies carry cache-EXCLUSIVE input_tokens alongside
+  // cache_read_input_tokens / cache_creation_input_tokens, so canonicalize
+  // prompt_tokens to total cache-inclusive input tokens.
   if (responseBody.usage?.input_tokens !== undefined) {
+    const rawInput = toNonNegativeTokenCount(responseBody.usage.input_tokens);
+    const cacheRead = toPositiveTokenCount(responseBody.usage.cache_read_input_tokens);
+    const cacheCreation = toPositiveTokenCount(responseBody.usage.cache_creation_input_tokens);
     return {
-      prompt_tokens: responseBody.usage.input_tokens || 0,
-      completion_tokens: responseBody.usage.output_tokens || 0,
-      cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.input_tokens_details?.cached_tokens,
-      cache_read_input_tokens: responseBody.usage.cache_read_input_tokens,
-      cache_creation_input_tokens: responseBody.usage.cache_creation_input_tokens
+      prompt_tokens: rawInput + (cacheRead || 0) + (cacheCreation || 0),
+      completion_tokens: toNonNegativeTokenCount(responseBody.usage.output_tokens),
+      cached_tokens:
+        toPositiveTokenCount(responseBody.usage.cached_tokens) ??
+        toPositiveTokenCount(responseBody.usage.input_tokens_details?.cached_tokens),
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheCreation,
+      reasoning_tokens:
+        toPositiveTokenCount(responseBody.usage.reasoning_tokens) ??
+        toPositiveTokenCount(responseBody.usage.output_tokens_details?.reasoning_tokens)
     };
   }
 
-  // OpenAI format
+  // OpenAI format (also preserves Anthropic cache fields when OpenAI-shaped proxies emit them)
   if (responseBody.usage?.prompt_tokens !== undefined) {
-    return {
-      prompt_tokens: responseBody.usage.prompt_tokens || 0,
-      completion_tokens: responseBody.usage.completion_tokens || 0,
-      cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.prompt_tokens_details?.cached_tokens,
-      reasoning_tokens: responseBody.usage.completion_tokens_details?.reasoning_tokens
+    const result = {
+      prompt_tokens: toNonNegativeTokenCount(responseBody.usage.prompt_tokens),
+      completion_tokens: toNonNegativeTokenCount(responseBody.usage.completion_tokens),
+      cached_tokens:
+        toPositiveTokenCount(responseBody.usage.cached_tokens) ??
+        toPositiveTokenCount(responseBody.usage.prompt_tokens_details?.cached_tokens) ??
+        toPositiveTokenCount(responseBody.usage.prompt_cache_hit_tokens),
+      reasoning_tokens:
+        toPositiveTokenCount(responseBody.usage.reasoning_tokens) ??
+        toPositiveTokenCount(responseBody.usage.completion_tokens_details?.reasoning_tokens)
     };
+    const cacheRead = toPositiveTokenCount(responseBody.usage.cache_read_input_tokens);
+    const cacheCreation =
+      toPositiveTokenCount(responseBody.usage.cache_creation_input_tokens) ??
+      toPositiveTokenCount(responseBody.usage.prompt_tokens_details?.cache_creation_tokens);
+    if (cacheRead !== undefined) result.cache_read_input_tokens = cacheRead;
+    if (cacheCreation !== undefined) result.cache_creation_input_tokens = cacheCreation;
+    return result;
   }
 
   // Gemini format (top-level usageMetadata)
@@ -54,13 +89,17 @@ export function extractUsageFromResponse(responseBody) {
   // { response: {...} }, so reading usageMetadata off the top level found nothing
   // and every one of those requests logged zero tokens. cachedContentTokenCount is
   // included so cached prompts are not billed as fresh.
+  // Gemini candidatesTokenCount excludes thoughtsTokenCount, so sum them to match
+  // canonical reasoning-inclusive completion_tokens (same as gemini-to-openai.js).
   const usageMetadata = responseBody.usageMetadata || responseBody.response?.usageMetadata;
   if (usageMetadata) {
+    const candidates = toNonNegativeTokenCount(usageMetadata.candidatesTokenCount);
+    const thoughts = toNonNegativeTokenCount(usageMetadata.thoughtsTokenCount);
     return {
-      prompt_tokens: usageMetadata.promptTokenCount || 0,
-      completion_tokens: usageMetadata.candidatesTokenCount || 0,
-      cached_tokens: usageMetadata.cachedContentTokenCount || 0,
-      reasoning_tokens: usageMetadata.thoughtsTokenCount || 0
+      prompt_tokens: toNonNegativeTokenCount(usageMetadata.promptTokenCount),
+      completion_tokens: candidates + thoughts,
+      cached_tokens: toNonNegativeTokenCount(usageMetadata.cachedContentTokenCount),
+      reasoning_tokens: thoughts
     };
   }
 
@@ -109,22 +148,57 @@ export function buildRequestDetail(base, overrides = {}) {
 export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, tool = null, label = "USAGE" }) {
   if (!tokens || typeof tokens !== "object") return;
 
-  const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
-  const outTokens = tokens.output_tokens ?? tokens.completion_tokens ?? 0;
+  const cachedTokens =
+    toPositiveTokenCount(tokens.cached_tokens) ??
+    toPositiveTokenCount(tokens.prompt_tokens_details?.cached_tokens) ??
+    toPositiveTokenCount(tokens.input_tokens_details?.cached_tokens) ??
+    toPositiveTokenCount(tokens.prompt_cache_hit_tokens);
+  const cacheReadInputTokens = toPositiveTokenCount(tokens.cache_read_input_tokens);
+  const cacheCreationInputTokens =
+    toPositiveTokenCount(tokens.cache_creation_input_tokens) ??
+    toPositiveTokenCount(tokens.prompt_tokens_details?.cache_creation_tokens);
+  const reasoningTokens =
+    toPositiveTokenCount(tokens.reasoning_tokens) ??
+    toPositiveTokenCount(tokens.completion_tokens_details?.reasoning_tokens) ??
+    toPositiveTokenCount(tokens.output_tokens_details?.reasoning_tokens);
 
-  if (inTokens === 0 && outTokens === 0) return;
+  // Compute promptTokens and completionTokens once with consistent precedence:
+  // prompt_tokens/completion_tokens win over raw input_tokens/output_tokens
+  // (e.g. claude-to-openai emits both cache-inclusive prompt_tokens and
+  // cache-exclusive input_tokens). When only raw Anthropic input_tokens is
+  // provided alongside Anthropic cache fields, canonicalize to cache-inclusive.
+  const hasPromptTokens = tokens.prompt_tokens !== undefined && tokens.prompt_tokens !== null;
+  const promptTokens = hasPromptTokens
+    ? toNonNegativeTokenCount(tokens.prompt_tokens)
+    : toNonNegativeTokenCount(tokens.input_tokens) + (cacheReadInputTokens || 0) + (cacheCreationInputTokens || 0);
+
+  const hasCompletionTokens = tokens.completion_tokens !== undefined && tokens.completion_tokens !== null;
+  const completionTokens = hasCompletionTokens
+    ? toNonNegativeTokenCount(tokens.completion_tokens)
+    : toNonNegativeTokenCount(tokens.output_tokens);
+
+  if (promptTokens === 0 && completionTokens === 0 && !cachedTokens && !cacheReadInputTokens && !cacheCreationInputTokens && !reasoningTokens) return;
 
   const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const accountSuffix = connectionId ? ` | account=${connectionId.slice(0, 8)}...` : "";
-  console.log(`${COLORS.green}[${time}] 📊 [${label}] ${provider.toUpperCase()} | in=${inTokens} | out=${outTokens}${accountSuffix}${COLORS.reset}`);
+  console.log(`${COLORS.green}[${time}] 📊 [${label}] ${provider.toUpperCase()} | in=${promptTokens} | out=${completionTokens}${accountSuffix}${COLORS.reset}`);
 
-  // Normalize to OpenAI token shape for storage
+  // Normalize to canonical OpenAI token shape for storage:
+  // - prompt_tokens is total cache-inclusive input tokens
+  // - completion_tokens is total reasoning-inclusive output tokens
+  // Keep cached_tokens (OpenAI/Gemini/Ollama/Responses) and cache_read_input_tokens (Claude)
+  // distinct so callers never duplicate one into the other; calculateCost reads
+  // `cached_tokens || cache_read_input_tokens` so both are honored without double-counting.
   const normalized = {
-    prompt_tokens: tokens.prompt_tokens ?? tokens.input_tokens ?? 0,
-    completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens
   };
+  if (cachedTokens !== undefined) normalized.cached_tokens = cachedTokens;
+  if (cacheReadInputTokens !== undefined) normalized.cache_read_input_tokens = cacheReadInputTokens;
+  if (cacheCreationInputTokens !== undefined) normalized.cache_creation_input_tokens = cacheCreationInputTokens;
+  if (reasoningTokens !== undefined) normalized.reasoning_tokens = reasoningTokens;
 
-  saveRequestUsage({
+  return saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
     tokens: normalized,

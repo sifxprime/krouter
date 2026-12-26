@@ -173,9 +173,13 @@ export function extractUsage(chunk) {
   if (!chunk || typeof chunk !== "object") return null;
 
   // Claude format (message_delta event)
+  // Canonicalize prompt_tokens to cache-inclusive total input tokens.
   if (chunk.type === "message_delta" && chunk.usage && typeof chunk.usage === "object") {
+    const rawInput = Number(chunk.usage.input_tokens) > 0 ? Number(chunk.usage.input_tokens) : 0;
+    const cacheRead = Number(chunk.usage.cache_read_input_tokens) > 0 ? Number(chunk.usage.cache_read_input_tokens) : 0;
+    const cacheCreation = Number(chunk.usage.cache_creation_input_tokens) > 0 ? Number(chunk.usage.cache_creation_input_tokens) : 0;
     return normalizeUsage({
-      prompt_tokens: chunk.usage.input_tokens || 0,
+      prompt_tokens: rawInput + cacheRead + cacheCreation,
       completion_tokens: chunk.usage.output_tokens || 0,
       cache_read_input_tokens: chunk.usage.cache_read_input_tokens,
       cache_creation_input_tokens: chunk.usage.cache_creation_input_tokens
@@ -200,8 +204,10 @@ export function extractUsage(chunk) {
     return normalizeUsage({
       prompt_tokens: chunk.usage.prompt_tokens,
       completion_tokens: chunk.usage.completion_tokens || 0,
-      cached_tokens: chunk.usage.prompt_tokens_details?.cached_tokens || chunk.usage.prompt_cache_hit_tokens,
-      reasoning_tokens: chunk.usage.completion_tokens_details?.reasoning_tokens,
+      cached_tokens: chunk.usage.cached_tokens || chunk.usage.prompt_tokens_details?.cached_tokens || chunk.usage.prompt_cache_hit_tokens,
+      cache_read_input_tokens: chunk.usage.cache_read_input_tokens,
+      cache_creation_input_tokens: chunk.usage.cache_creation_input_tokens || chunk.usage.prompt_tokens_details?.cache_creation_tokens,
+      reasoning_tokens: chunk.usage.reasoning_tokens || chunk.usage.completion_tokens_details?.reasoning_tokens,
       prompt_tokens_details: chunk.usage.prompt_tokens_details,
       completion_tokens_details: chunk.usage.completion_tokens_details
     });
@@ -209,11 +215,15 @@ export function extractUsage(chunk) {
 
   // Gemini format (Antigravity)
   // Antigravity wraps usageMetadata inside response: { response: { usageMetadata: {...} } }
+  // Gemini candidatesTokenCount excludes thoughtsTokenCount, so sum them to match
+  // canonical reasoning-inclusive completion_tokens.
   const usageMeta = chunk.usageMetadata || chunk.response?.usageMetadata;
   if (usageMeta && typeof usageMeta === "object") {
+    const candidates = Number(usageMeta.candidatesTokenCount) > 0 ? Number(usageMeta.candidatesTokenCount) : 0;
+    const thoughts = Number(usageMeta.thoughtsTokenCount) > 0 ? Number(usageMeta.thoughtsTokenCount) : 0;
     return normalizeUsage({
       prompt_tokens: usageMeta.promptTokenCount || 0,
-      completion_tokens: usageMeta.candidatesTokenCount || 0,
+      completion_tokens: candidates + thoughts,
       total_tokens: usageMeta.totalTokenCount,
       cached_tokens: usageMeta.cachedContentTokenCount,
       reasoning_tokens: usageMeta.thoughtsTokenCount
