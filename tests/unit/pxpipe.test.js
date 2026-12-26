@@ -242,4 +242,118 @@ describe("pxpipe live package multi-format integration", () => {
     expect(unsupported.body).toBeNull();
     expect(unsupported.summary.reason).toBe("unsupported_model");
   });
+
+  it("disables history collapse by default on implicit-prefix-cache formats (Gemini/Antigravity) to preserve prompt cache", async () => {
+    const seen = [];
+    const transform = vi.fn(async ({ format, options }) => {
+      seen.push({ format, options });
+      return {
+        applied: true,
+        reason: "applied",
+        body: new TextEncoder().encode(JSON.stringify({ request: { contents: [] } })),
+        info: {
+          compressedChars: 25000,
+          imageCount: 2,
+          imageBytes: 5000,
+          imagePixels: 1500000,
+          imageTokens: 1000,
+          baselineImagedTokens: 6000,
+          nativeInjectedTokens: 40,
+        },
+        cache: { ownsCacheControl: false, markerCount: 0 },
+      };
+    });
+
+    for (const fmt of ["gemini", "gemini-cli", "antigravity"]) {
+      await compressWithPxpipe(claudeBody(), {
+        enabled: true,
+        format: fmt,
+        model: "gemini-4-neon-high",
+        minChars: 1000,
+        transform,
+      });
+    }
+    for (const fmt of ["claude", "openai", "openai-responses"]) {
+      await compressWithPxpipe(claudeBody(), {
+        enabled: true,
+        format: fmt,
+        model: fmt === "claude" ? "claude-fable-5" : "gpt-5.6-sol",
+        minChars: 1000,
+        transform,
+      });
+    }
+    // Explicit override still honored
+    await compressWithPxpipe(claudeBody(), {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      collapseHistory: true,
+      transform,
+    });
+
+    expect(seen.slice(0, 3).map((s) => s.options)).toEqual([
+      { minCompressChars: 1000, collapseHistory: false },
+      { minCompressChars: 1000, collapseHistory: false },
+      { minCompressChars: 1000, collapseHistory: false },
+    ]);
+    expect(seen.slice(3, 6).map((s) => s.options)).toEqual([
+      { minCompressChars: 1000 },
+      { minCompressChars: 1000 },
+      { minCompressChars: 1000 },
+    ]);
+    expect(seen[6].options).toEqual({ minCompressChars: 1000 });
+  });
+
+  it("keeps Antigravity multi-turn prefix byte-identical across turns when pxpipe-proxy is installed", async () => {
+    const install = await import("@/lib/pxpipe/install.js");
+    if (!install.getInstallInfo().installed) return;
+    const loader = await import("@/lib/pxpipe/loader.js");
+    await loader.configureModelBases(["gemini"]);
+    const transform = await loader.getTransform();
+
+    const bigSystem = Array.from({ length: 320 }, (_, i) =>
+      `Rule ${i}: Always preserve prompt prefix stability across multi-turn agent tool loops.`
+    ).join("\n");
+    const contents = [
+      { role: "user", parts: [{ text: "Start investigating the issue." }] },
+    ];
+    let prevOut = null;
+
+    for (let turn = 1; turn <= 12; turn++) {
+      const agyBody = {
+        project: "test-proj",
+        model: "gemini-4-neon-high",
+        userAgent: "antigravity",
+        request: {
+          systemInstruction: { parts: [{ text: bigSystem }] },
+          contents: structuredClone(contents),
+        },
+      };
+      const { body, summary } = await compressWithPxpipe(agyBody, {
+        enabled: true,
+        format: "antigravity",
+        model: "gemini-4-neon-high",
+        minChars: 1000,
+        transform,
+      });
+      expect(summary.applied).toBe(true);
+      if (prevOut) {
+        expect(body.request.systemInstruction).toEqual(prevOut.request.systemInstruction);
+        // Every prior turn in contents must remain byte-identical (strict append-only prefix).
+        for (let i = 0; i < prevOut.request.contents.length; i++) {
+          expect(body.request.contents[i]).toEqual(prevOut.request.contents[i]);
+        }
+      }
+      prevOut = body;
+      contents.push({
+        role: "model",
+        parts: [{ functionCall: { name: "run_command", args: { cmd: `step ${turn}` } }, thoughtSignature: `sig_${turn}` }],
+      });
+      contents.push({
+        role: "user",
+        parts: [{ functionResponse: { name: "run_command", response: { output: `step ${turn} output: ` + "x".repeat(6000) } } }],
+      });
+    }
+  });
 });

@@ -35,11 +35,24 @@ const SUPPORTED_PXPIPE_FORMATS = new Set([
   FORMATS.OPENAI_RESPONSE,
 ]);
 
+// Formats whose upstream relies on implicit prefix caching without explicit
+// cache_control breakpoints (pxpipe's ownsCacheControl === false). History
+// collapse mutates contents[0] every ~4 turns (8 history units) when sealing a
+// new epoch PNG, invalidating the entire implicit prompt cache back to 0 cached
+// tokens on every seal. Static system+tools PNG compression and in-place large
+// tool-result PNG compression remain byte-stable across turns, so disable
+// history collapse by default on these formats unless explicitly requested.
+const IMPLICIT_PREFIX_CACHE_FORMATS = new Set([
+  FORMATS.GEMINI,
+  FORMATS.GEMINI_CLI,
+  FORMATS.ANTIGRAVITY,
+]);
+
 // Transform a supported request body through pxpipe (Claude, Gemini/Antigravity,
 // OpenAI Chat/Responses). Returns { body: <new body object> | null, summary }.
 // opts.transform is injected by the host (src side) so open-sse stays free of
 // filesystem/install concerns and remains usable standalone.
-export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform } = {}) {
+export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform, collapseHistory } = {}) {
   if (!enabled) return skipped("disabled");
   if (typeof transform !== "function") return skipped("not_installed");
   if (!body) return skipped("missing_body");
@@ -55,6 +68,12 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   try {
     const encoded = new TextEncoder().encode(JSON.stringify(body));
     const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
+    const effectiveCollapseHistory = typeof collapseHistory === "boolean"
+      ? collapseHistory
+      : !IMPLICIT_PREFIX_CACHE_FORMATS.has(format);
+    const transformOptions = effectiveCollapseHistory
+      ? { minCompressChars: threshold }
+      : { minCompressChars: threshold, collapseHistory: false };
     // Transform is local CPU work and can't be aborted; race a timer and discard
     // the result if it loses (input body is never mutated).
     const result = await Promise.race([
@@ -62,7 +81,7 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
         body: encoded,
         model,
         format,
-        options: { minCompressChars: threshold },
+        options: transformOptions,
       }),
       new Promise((resolve) => setTimeout(() => resolve(null), budget)),
     ]);
