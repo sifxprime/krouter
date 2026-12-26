@@ -334,7 +334,7 @@ describe("pxpipe live package multi-format integration", () => {
       };
     });
 
-    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBe(900_000);
+    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBe(700_000);
 
     // ~10k estimated tokens (~40k chars)
     const mediumBody = {
@@ -444,7 +444,7 @@ describe("pxpipe live package multi-format integration", () => {
     expect(imgRes.summary.collapseHighWaterTriggered).toBe(false);
 
     // 7. Long 1.88M-char Gemini 4 session with compressible tool results + thoughtSignatures
-    //    estimates post-compression tokens (~180k-200k), well below 900k -> no premature collapse.
+    //    estimates post-compression tokens (~180k-210k), well below 700k -> no premature collapse.
     const toolContents = [];
     for (let i = 0; i < 30; i++) {
       toolContents.push({
@@ -460,7 +460,7 @@ describe("pxpipe live package multi-format integration", () => {
     const longSessionBody = { model: "gemini-4-neon-high", request: { contents: toolContents } };
     const longEst = estimatePromptTokens(longSessionBody);
     expect(longEst).toBeGreaterThan(100_000);
-    expect(longEst).toBeLessThan(220_000);
+    expect(longEst).toBeLessThan(240_000);
     const longRes = await compressWithPxpipe(longSessionBody, {
       enabled: true,
       format: "antigravity",
@@ -483,6 +483,106 @@ describe("pxpipe live package multi-format integration", () => {
       },
     };
     expect(estimatePromptTokens(exactToolBody)).toBeGreaterThanOrEqual(90_000);
+
+    // 9. Fact-sheet overhead (~6% chars / 4) is included on discounted functionResponse payloads.
+    const singleToolLen = 100_000;
+    const singleToolBody = {
+      request: {
+        contents: [
+          { role: "user", parts: [{ functionResponse: { name: "run_command", response: { output: "x".repeat(singleToolLen) } } }] },
+        ],
+      },
+    };
+    const expectedImages = Math.ceil(singleToolLen / 28_080); // 4
+    const expectedFactSheet = Math.ceil((singleToolLen * 0.06) / 4); // 1500
+    const expectedMinWithFactSheet = expectedImages * 1500 + 100 + expectedFactSheet; // 7600
+    const singleToolEst = estimatePromptTokens(singleToolBody);
+    expect(singleToolEst).toBeGreaterThanOrEqual(expectedMinWithFactSheet);
+    expect(singleToolEst).toBeLessThan(expectedMinWithFactSheet + 200);
+
+    // 10. First-key-only selection: if the first qualifying key ("content") exceeds max
+    //     compressible chars (300k > 280.8k), do NOT fall through to discount later key ("output").
+    const multiKeyToolBody = {
+      request: {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                functionResponse: {
+                  name: "run_command",
+                  response: { content: "a".repeat(300_000), output: "b".repeat(10_000) },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    // Both 300k + 10k must be counted at raw text cost (~77,500 tokens), NOT discounting output.
+    expect(estimatePromptTokens(multiKeyToolBody)).toBeGreaterThanOrEqual(77_500);
+
+    // 11. Non-image inlineData (PDF, audio, video) must NOT receive the flat 1,500-token image discount.
+    const pdfBody = {
+      request: {
+        contents: [
+          {
+            role: "user",
+            parts: [{ inlineData: { mimeType: "application/pdf", data: "P".repeat(400_000) } }],
+          },
+        ],
+      },
+    };
+    expect(estimatePromptTokens(pdfBody)).toBeGreaterThanOrEqual(100_000);
+    const audioBody = {
+      request: {
+        contents: [
+          {
+            role: "user",
+            parts: [{ inlineData: { mimeType: "audio/mp3", data: "A".repeat(200_000) } }],
+          },
+        ],
+      },
+    };
+    expect(estimatePromptTokens(audioBody)).toBeGreaterThanOrEqual(50_000);
+
+    // 12. Cyclic objects and arrays do not infinite-loop in estimatePromptTokens.
+    const cyclicObj = { text: "hello world" };
+    cyclicObj.self = cyclicObj;
+    const cyclicArr = [cyclicObj];
+    cyclicArr.push(cyclicArr);
+    cyclicObj.arr = cyclicArr;
+    const cyclicEst = estimatePromptTokens(cyclicObj);
+    expect(cyclicEst).toBeGreaterThan(0);
+    expect(cyclicEst).toBeLessThan(100);
+  });
+
+  it("does not emit unhandledRejection when transform rejects after timeout", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectLater;
+      const slowRejectTransform = () =>
+        new Promise((_, reject) => {
+          rejectLater = reject;
+        });
+      const { body, summary } = await compressWithPxpipe(claudeBody(), {
+        enabled: true,
+        format: "claude",
+        minChars: 1000,
+        timeoutMs: 25,
+        transform: slowRejectTransform,
+      });
+      expect(body).toBeNull();
+      expect(summary.reason).toBe("timeout");
+      // Reject after timeout has already fired and allow microtask/timer ticks to flush.
+      rejectLater(new Error("late failure after timeout"));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("scales pxpipe timeout dynamically for large payloads while respecting explicit and env overrides", async () => {
@@ -500,8 +600,14 @@ describe("pxpipe live package multi-format integration", () => {
       expect(resolveTimeoutMs(3_000_000)).toBe(52_500);
       expect(resolveTimeoutMs(4_000_000)).toBe(MAX_DYNAMIC_TIMEOUT_MS);
 
-      // Default settingsRepo value (15000) still allows dynamic scaling on large payloads
+      // Default settingsRepo value (15000) without timeoutMsExplicit still allows dynamic scaling
       expect(resolveTimeoutMs(2_000_000, DEFAULT_TIMEOUT_MS)).toBe(37_500);
+      // 0 or null treated as auto
+      expect(resolveTimeoutMs(2_000_000, 0)).toBe(37_500);
+      expect(resolveTimeoutMs(2_000_000, null)).toBe(37_500);
+
+      // Explicit timeoutMsExplicit: true locks even 15000 without aliasing default
+      expect(resolveTimeoutMs(4_000_000, DEFAULT_TIMEOUT_MS, true)).toBe(DEFAULT_TIMEOUT_MS);
 
       // Explicit non-default caller timeoutMs always wins
       expect(resolveTimeoutMs(4_000_000, 50)).toBe(50);
@@ -511,11 +617,11 @@ describe("pxpipe live package multi-format integration", () => {
       process.env.KROUTER_PXPIPE_TIMEOUT_MS = "15000";
       expect(resolveTimeoutMs(4_000_000)).toBe(15_000);
       expect(resolveTimeoutMs(4_000_000, DEFAULT_TIMEOUT_MS)).toBe(15_000);
-      // Explicit non-default caller override still wins over env
+      // Explicit non-default caller override or timeoutMsExplicit still wins over env
       expect(resolveTimeoutMs(4_000_000, 50)).toBe(50);
-
       process.env.KROUTER_PXPIPE_TIMEOUT_MS = "45000";
       expect(resolveTimeoutMs(100_000)).toBe(45_000);
+      expect(resolveTimeoutMs(4_000_000, DEFAULT_TIMEOUT_MS, true)).toBe(DEFAULT_TIMEOUT_MS);
     } finally {
       if (prevEnv === undefined) delete process.env.KROUTER_PXPIPE_TIMEOUT_MS;
       else process.env.KROUTER_PXPIPE_TIMEOUT_MS = prevEnv;

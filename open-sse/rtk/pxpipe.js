@@ -23,6 +23,9 @@ const TOOL_RESULT_CHARS_PER_IMAGE = 28_080;
 const TOOL_RESULT_MAX_IMAGES = 10;
 const TOOL_RESULT_MAX_COMPRESSIBLE_CHARS = TOOL_RESULT_CHARS_PER_IMAGE * TOOL_RESULT_MAX_IMAGES;
 const TOOL_RESULT_POINTER_TOKENS = 100;
+// Approximate ratio of extracted fact-sheet text retained alongside imaged
+// tool results in pxpipe-proxy's compressGoogleToolResults.
+const TOOL_RESULT_FACT_SHEET_RATIO = 0.06;
 const TOOL_RESULT_TEXT_KEYS = ["content", "output", "result", "error"];
 const EXACT_TEXT_TOOL_NAMES = new Set([
   "read",
@@ -34,11 +37,12 @@ const EXACT_TEXT_TOOL_NAMES = new Set([
 // High-water safety valve (estimated post-compression prompt tokens) for
 // implicit-prefix-cache formats (Gemini/Antigravity, 1M context window). Below
 // this threshold, collapseHistory defaults to false so prefix caches stay warm;
-// once a session nears the 1M window, allow coarse history collapse to prevent
-// 400 context-window errors (unless collapseHistory: false was explicitly
-// forced by the caller). Set KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS=0 (or
-// pass collapseHighWaterTokens: 0) to disable auto-collapse.
-export const DEFAULT_COLLAPSE_HIGH_WATER_TOKENS = 900_000;
+// once a session nears the 1M window (~30% headroom at 700k), allow coarse
+// history collapse to prevent 400 context-window errors (unless
+// collapseHistory: false was explicitly forced by the caller). Set
+// KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS=0 (or pass
+// collapseHighWaterTokens: 0) to disable auto-collapse.
+export const DEFAULT_COLLAPSE_HIGH_WATER_TOKENS = 700_000;
 
 function isExactTextToolName(name) {
   if (typeof name !== "string" || !name) return false;
@@ -64,16 +68,18 @@ function estTokens(chars) {
 
 // Resolve transform timeout budget (ms).
 // Precedence:
-// 1. Explicit caller timeoutMs when set to a non-default positive value.
+// 1. Explicit caller timeoutMs when positive AND either timeoutMsExplicit is
+//    true or timeoutMs !== DEFAULT_TIMEOUT_MS. (0 / null / undefined = auto.)
 // 2. KROUTER_PXPIPE_TIMEOUT_MS env override when set to a positive number.
 // 3. Dynamic scaling from DEFAULT_TIMEOUT_MS (15s) up to MAX_DYNAMIC_TIMEOUT_MS
 //    (60s) for large payloads (>500k chars) to prevent fail-open double cache
 //    busts on 1M-4M-char requests. Note: callers that forward the default
-//    settingsRepo value (15000) still get dynamic scaling on large payloads;
-//    set KROUTER_PXPIPE_TIMEOUT_MS=15000 to enforce a hard 15s cap.
-export function resolveTimeoutMs(originalChars, optTimeoutMs) {
+//    settingsRepo value (15000) without timeoutMsExplicit still get dynamic
+//    scaling on large payloads; pass timeoutMsExplicit: true or set
+//    KROUTER_PXPIPE_TIMEOUT_MS=15000 to enforce a hard 15s cap.
+export function resolveTimeoutMs(originalChars, optTimeoutMs, timeoutMsExplicit = false) {
   const opt = optTimeoutMs !== undefined && optTimeoutMs !== null ? Number(optTimeoutMs) : NaN;
-  if (Number.isFinite(opt) && opt > 0 && opt !== DEFAULT_TIMEOUT_MS) {
+  if (Number.isFinite(opt) && opt > 0 && (timeoutMsExplicit || opt !== DEFAULT_TIMEOUT_MS)) {
     return opt;
   }
   const envRaw = process.env.KROUTER_PXPIPE_TIMEOUT_MS;
@@ -89,7 +95,7 @@ export function resolveTimeoutMs(originalChars, optTimeoutMs) {
   return Math.min(MAX_DYNAMIC_TIMEOUT_MS, DEFAULT_TIMEOUT_MS + extraMs);
 }
 
-// Estimate post-compression prompt tokens while discounting raw base64 media
+// Estimate post-compression prompt tokens while discounting raw base64 image
 // payloads, opaque Gemini thoughtSignature replay tokens, and large tool-result
 // payloads that pxpipe will image in-place, so 75k-150k billed prompts do not
 // prematurely trip the high-water collapse safety valve.
@@ -98,6 +104,7 @@ export function estimatePromptTokens(body) {
   let textChars = 0;
   let imageCount = 0;
   let extraTokens = 0;
+  const seen = new WeakSet();
   const stack = [body];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -114,13 +121,22 @@ export function estimatePromptTokens(body) {
       textChars += String(node).length;
       continue;
     }
+    if (seen.has(node)) continue;
+    seen.add(node);
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i++) stack.push(node[i]);
       continue;
     }
-    // Gemini inlineData / inline_data or Anthropic image/document source with base64 data
+    // Gemini inlineData / inline_data: only apply the flat image token discount
+    // for image/* (or unspecified mimeType); do not flat-discount PDFs/audio/video.
     const inline = node.inlineData || node.inline_data;
-    if (inline && typeof inline === "object" && typeof inline.data === "string") {
+    const inlineMime = inline && typeof inline === "object" ? (inline.mimeType ?? inline.mime_type) : undefined;
+    if (
+      inline &&
+      typeof inline === "object" &&
+      typeof inline.data === "string" &&
+      (!inlineMime || (typeof inlineMime === "string" && inlineMime.startsWith("image/")))
+    ) {
       imageCount++;
       for (const [k, v] of Object.entries(node)) {
         if (k === "inlineData" || k === "inline_data") continue;
@@ -135,27 +151,34 @@ export function estimatePromptTokens(body) {
       continue;
     }
     // Gemini functionResponse payloads that compressGoogleToolResults will image
-    // in-place (non-exact-text tools, >=4500 chars, <=10 image pages, no parts yet).
+    // in-place (non-exact-text tools, first qualifying key >=4500 chars and
+    // <=10 image pages, no parts yet). Matches pxpipe-proxy/dist/core/google.js:
+    // if the first key >=4500 chars exceeds max, do NOT fall through to later keys.
     const fr = node.functionResponse;
     if (fr && typeof fr === "object" && !Array.isArray(fr)) {
       const resp = fr.response;
       const hasParts = Array.isArray(fr.parts) && fr.parts.length > 0;
-      const compressibleKey =
+      let compressibleKey;
+      if (
         !hasParts &&
         !isExactTextToolName(fr.name) &&
         resp &&
         typeof resp === "object" &&
         !Array.isArray(resp)
-          ? TOOL_RESULT_TEXT_KEYS.find(
-              (k) =>
-                typeof resp[k] === "string" &&
-                resp[k].length >= TOOL_RESULT_MIN_CHARS &&
-                resp[k].length <= TOOL_RESULT_MAX_COMPRESSIBLE_CHARS
-            )
-          : undefined;
+      ) {
+        const firstKey = TOOL_RESULT_TEXT_KEYS.find(
+          (k) => typeof resp[k] === "string" && resp[k].length >= TOOL_RESULT_MIN_CHARS
+        );
+        if (firstKey && resp[firstKey].length <= TOOL_RESULT_MAX_COMPRESSIBLE_CHARS) {
+          compressibleKey = firstKey;
+        }
+      }
       if (compressibleKey) {
-        imageCount += Math.ceil(resp[compressibleKey].length / TOOL_RESULT_CHARS_PER_IMAGE);
-        extraTokens += TOOL_RESULT_POINTER_TOKENS;
+        const len = resp[compressibleKey].length;
+        imageCount += Math.ceil(len / TOOL_RESULT_CHARS_PER_IMAGE);
+        extraTokens +=
+          TOOL_RESULT_POINTER_TOKENS +
+          Math.ceil((len * TOOL_RESULT_FACT_SHEET_RATIO) / EST_CHARS_PER_TOKEN);
         for (const [k, v] of Object.entries(resp)) {
           if (k === compressibleKey) continue;
           textChars += k.length + 3;
@@ -228,7 +251,7 @@ const IMPLICIT_PREFIX_CACHE_FORMATS = new Set([
 // OpenAI Chat/Responses). Returns { body: <new body object> | null, summary }.
 // opts.transform is injected by the host (src side) so open-sse stays free of
 // filesystem/install concerns and remains usable standalone.
-export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform, collapseHistory, collapseHighWaterTokens } = {}) {
+export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, timeoutMsExplicit, transform, collapseHistory, collapseHighWaterTokens } = {}) {
   if (!enabled) return skipped("disabled");
   if (typeof transform !== "function") return skipped("not_installed");
   if (!body) return skipped("missing_body");
@@ -244,7 +267,7 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
 
   try {
     const encoded = new TextEncoder().encode(rawJson);
-    const budget = resolveTimeoutMs(originalChars, timeoutMs);
+    const budget = resolveTimeoutMs(originalChars, timeoutMs, timeoutMsExplicit === true);
     let effectiveCollapseHistory;
     let collapseHighWaterTriggered = false;
     if (typeof collapseHistory === "boolean") {
@@ -262,17 +285,25 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
         ? { minCompressChars: threshold }
         : { minCompressChars: threshold, collapseHistory: effectiveCollapseHistory };
     // Transform is local CPU work and can't be aborted; race a timer and discard
-    // the result if it loses (input body is never mutated).
+    // the result if it loses (input body is never mutated). Attach a no-op catch
+    // on timeout so post-timeout rejections cannot trigger unhandledRejection,
+    // while pre-timeout errors still propagate to our catch block.
     let timer;
-    const result = await Promise.race([
+    const transformP = Promise.resolve().then(() =>
       transform({
         body: encoded,
         model,
         format,
         options: transformOptions,
-      }),
+      })
+    );
+    const result = await Promise.race([
+      transformP,
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(null), budget);
+        timer = setTimeout(() => {
+          transformP.catch(() => {});
+          resolve(null);
+        }, budget);
       }),
     ]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
