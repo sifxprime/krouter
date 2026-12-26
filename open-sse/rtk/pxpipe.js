@@ -154,9 +154,10 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
       collapseHighWaterTriggered = highWater > 0 && promptTokensEst >= highWater;
       effectiveCollapseHistory = collapseHighWaterTriggered;
     }
-    const transformOptions = effectiveCollapseHistory
-      ? { minCompressChars: threshold }
-      : { minCompressChars: threshold, collapseHistory: false };
+    const transformOptions =
+      typeof collapseHistory !== "boolean" && !IMPLICIT_PREFIX_CACHE_FORMATS.has(format)
+        ? { minCompressChars: threshold }
+        : { minCompressChars: threshold, collapseHistory: effectiveCollapseHistory };
     // Transform is local CPU work and can't be aborted; race a timer and discard
     // the result if it loses (input body is never mutated).
     const result = await Promise.race([

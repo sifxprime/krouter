@@ -307,7 +307,7 @@ describe("pxpipe live package multi-format integration", () => {
       { minCompressChars: 1000 },
       { minCompressChars: 1000 },
     ]);
-    expect(seen[6].options).toEqual({ minCompressChars: 1000 });
+    expect(seen[6].options).toEqual({ minCompressChars: 1000, collapseHistory: true });
   });
 
   it("enables history collapse safety valve on implicit-prefix-cache formats when estimated prompt tokens exceed high-water threshold", async () => {
@@ -367,7 +367,7 @@ describe("pxpipe live package multi-format integration", () => {
       collapseHighWaterTokens: 8_000,
       transform,
     });
-    expect(seen[1].options).toEqual({ minCompressChars: 1000 });
+    expect(seen[1].options).toEqual({ minCompressChars: 1000, collapseHistory: true });
     expect(above.summary.collapseHistory).toBe(true);
     expect(above.summary.collapseHighWaterTriggered).toBe(true);
 
@@ -408,7 +408,7 @@ describe("pxpipe live package multi-format integration", () => {
         minChars: 1000,
         transform,
       });
-      expect(seen[4].options).toEqual({ minCompressChars: 1000 });
+      expect(seen[4].options).toEqual({ minCompressChars: 1000, collapseHistory: true });
       expect(envTriggered.summary.collapseHighWaterTriggered).toBe(true);
     } finally {
       if (prevEnv === undefined) delete process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS;
