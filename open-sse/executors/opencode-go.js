@@ -100,7 +100,7 @@ export function toOpenCodeGoResponsesBody(model, body, stream, credentials) {
         : item))
     : translated.input;
 
-  const base = withoutKeys(translated, ["max_tokens", "max_completion_tokens", "reasoning_effort", "reasoning", "response_format", "text", "tools", "tool_choice", "instructions", "input"]);
+  const base = withoutKeys(translated, ["max_tokens", "max_completion_tokens", "reasoning_effort", "reasoning", "response_format", "text", "tools", "tool_choice", "instructions", "input", "prompt_cache_key", "prompt_cache_retention"]);
   return {
     ...base,
     input,
@@ -270,7 +270,7 @@ export class OpenCodeGoExecutor extends BaseExecutor {
     const reasoning = clientBody?.reasoning;
     return {
       ...source,
-      [SESSION_FIELD]: openCodeGoSessionId({ credentials: source, body, clientTool }),
+      [SESSION_FIELD]: openCodeGoSessionId({ credentials: source, body: clientBody || body, clientTool }),
       ...(reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)
         ? { [CLIENT_REASONING_FIELD]: { effort: reasoning.effort, summary: reasoning.summary } }
         : {}),

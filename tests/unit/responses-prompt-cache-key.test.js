@@ -1,13 +1,29 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("../../open-sse/utils/proxyFetch.js", async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, proxyAwareFetch: vi.fn() };
+});
+
 import "../translator/registerAll.js";
+import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import {
   openaiToOpenAIResponsesRequest,
   openaiResponsesToOpenAIRequest,
 } from "../../open-sse/translator/request/openai-responses.js";
 import { convertResponsesApiFormat } from "../../open-sse/translator/helpers/responsesApiHelper.js";
+import { stripUnsupportedParams } from "../../open-sse/translator/helpers/paramSupport.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
+import { GithubExecutor } from "../../open-sse/executors/github.js";
+import {
+  OpenCodeGoExecutor,
+  OPENCODE_GO_SESSION_HEADER,
+  openCodeGoSessionId,
+  toOpenCodeGoResponsesBody,
+} from "../../open-sse/executors/opencode-go.js";
+import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 
 const chat = (extra = {}) => ({
   model: "gpt-5.4",
@@ -22,16 +38,32 @@ const responsesInput = (extra = {}) => ({
 });
 
 describe("OpenAI Chat -> Responses prompt_cache_key", () => {
-  it("preserves explicit non-empty prompt_cache_key verbatim", () => {
+  it("trims explicit non-empty prompt_cache_key within 256 chars", () => {
     const out = openaiToOpenAIResponsesRequest("gpt-5.4", chat({ prompt_cache_key: "  Exact-Key_123  " }), true);
-    expect(out.prompt_cache_key).toBe("  Exact-Key_123  ");
+    expect(out.prompt_cache_key).toBe("Exact-Key_123");
+    const exact256 = "k".repeat(256);
+    expect(openaiToOpenAIResponsesRequest("gpt-5.4", chat({ prompt_cache_key: ` ${exact256} ` }), true).prompt_cache_key).toBe(exact256);
   });
 
-  it("preserves explicit prompt_cache_key verbatim on the input[] pass-through path", () => {
-    const body = responsesInput({ prompt_cache_key: "resp-key-abc" });
+  it("trims explicit prompt_cache_key on the input[] pass-through path without mutating input body", () => {
+    const body = responsesInput({ prompt_cache_key: "  resp-key-abc  " });
     const out = openaiToOpenAIResponsesRequest("gpt-5.4", body, true);
     expect(out.prompt_cache_key).toBe("resp-key-abc");
-    expect(body.prompt_cache_key).toBe("resp-key-abc");
+    expect(body.prompt_cache_key).toBe("  resp-key-abc  ");
+  });
+
+  it("falls through to fallback candidates when explicit prompt_cache_key exceeds 256 chars", () => {
+    const overlong = "x".repeat(257);
+    const out = openaiToOpenAIResponsesRequest("gpt-5.4", chat({
+      prompt_cache_key: overlong,
+      session_id: "fallback-sess-257",
+    }), true);
+    expect(out.prompt_cache_key).toBe("fallback-sess-257");
+
+    const noFallback = openaiToOpenAIResponsesRequest("gpt-5.4", responsesInput({
+      prompt_cache_key: overlong,
+    }), true);
+    expect(noFallback).not.toHaveProperty("prompt_cache_key");
   });
 
   it("prefers explicit prompt_cache_key over session_id and conversation_id", () => {
@@ -96,18 +128,18 @@ describe("OpenAI Chat -> Responses prompt_cache_key", () => {
 });
 
 describe("OpenAI Chat -> Responses prompt_cache_retention", () => {
-  it("preserves non-empty prompt_cache_retention on both messages and input[] paths", () => {
+  it("trims and preserves allowlisted prompt_cache_retention values on both messages and input[] paths", () => {
     expect(
-      openaiToOpenAIResponsesRequest("gpt-5.4", chat({ prompt_cache_retention: "24h" }), true).prompt_cache_retention
+      openaiToOpenAIResponsesRequest("gpt-5.4", chat({ prompt_cache_retention: "  24h  " }), true).prompt_cache_retention
     ).toBe("24h");
     expect(
-      openaiToOpenAIResponsesRequest("gpt-5.4", responsesInput({ prompt_cache_retention: "in_memory" }), true).prompt_cache_retention
+      openaiToOpenAIResponsesRequest("gpt-5.4", responsesInput({ prompt_cache_retention: " in_memory " }), true).prompt_cache_retention
     ).toBe("in_memory");
   });
 
-  it("omits absent or invalid prompt_cache_retention on both paths", () => {
+  it("omits absent, invalid, or non-allowlisted prompt_cache_retention on both paths", () => {
     expect(openaiToOpenAIResponsesRequest("gpt-5.4", chat(), true)).not.toHaveProperty("prompt_cache_retention");
-    for (const invalid of ["", "   ", null, 42]) {
+    for (const invalid of ["", "   ", null, 42, "1h", "7d", "24H", "IN_MEMORY", "forever"]) {
       expect(
         openaiToOpenAIResponsesRequest("gpt-5.4", chat({ prompt_cache_retention: invalid }), true)
       ).not.toHaveProperty("prompt_cache_retention");
@@ -145,9 +177,86 @@ describe("Pipeline integration and non-OpenAI safety", () => {
     expect(wire).not.toHaveProperty("prompt_cache_retention");
   });
 
-  it("still strips prompt_cache_key when converting Responses -> Chat Completions", () => {
-    const body = responsesInput({ prompt_cache_key: "strip-me" });
-    expect(openaiResponsesToOpenAIRequest("gpt-4o", body, true)).not.toHaveProperty("prompt_cache_key");
-    expect(convertResponsesApiFormat(body)).not.toHaveProperty("prompt_cache_key");
+  it("strips prompt_cache_key and prompt_cache_retention when converting Responses -> Chat Completions", () => {
+    const body = responsesInput({ prompt_cache_key: "strip-me", prompt_cache_retention: "24h" });
+    const translated = openaiResponsesToOpenAIRequest("gpt-4o", body, true);
+    expect(translated).not.toHaveProperty("prompt_cache_key");
+    expect(translated).not.toHaveProperty("prompt_cache_retention");
+    const converted = convertResponsesApiFormat(body);
+    expect(converted).not.toHaveProperty("prompt_cache_key");
+    expect(converted).not.toHaveProperty("prompt_cache_retention");
+  });
+
+  it("GithubExecutor.executeWithResponsesEndpoint strips prompt_cache_retention while keeping prompt_cache_key", async () => {
+    const exec = new GithubExecutor();
+    let sentBody = null;
+    proxyAwareFetch.mockReset();
+    proxyAwareFetch.mockImplementation(async (_url, init) => {
+      sentBody = JSON.parse(init.body);
+      return new Response("{}", { status: 400, headers: { "Content-Type": "application/json" } });
+    });
+    const result = await exec.executeWithResponsesEndpoint({
+      model: "gpt-5.4",
+      body: chat({ prompt_cache_key: "gh-key-1", prompt_cache_retention: "24h" }),
+      stream: true,
+      credentials: { apiKey: "test-token" },
+    });
+    expect(sentBody.prompt_cache_key).toBe("gh-key-1");
+    expect(sentBody).not.toHaveProperty("prompt_cache_retention");
+    expect(result.transformedBody).not.toHaveProperty("prompt_cache_retention");
+  });
+
+  it("opencode-go and opencode Responses bodies strip prompt_cache_key and prompt_cache_retention", () => {
+    const goWire = toOpenCodeGoResponsesBody(
+      "gpt-5.4",
+      chat({ prompt_cache_key: "go-key-1", session_id: "sess-1", prompt_cache_retention: "24h" }),
+      true,
+      {}
+    );
+    expect(goWire).not.toHaveProperty("prompt_cache_key");
+    expect(goWire).not.toHaveProperty("prompt_cache_retention");
+
+    const ocExec = new OpenCodeExecutor();
+    const ocWire = ocExec.transformRequest(
+      "muse-spark-1.2-contributor-free",
+      chat({ prompt_cache_key: "oc-key-1", session_id: "sess-2", prompt_cache_retention: "in_memory" }),
+      true,
+      {}
+    );
+    expect(ocWire).not.toHaveProperty("prompt_cache_key");
+    expect(ocWire).not.toHaveProperty("prompt_cache_retention");
+  });
+
+  it("paramSupport strips prompt_cache_key and prompt_cache_retention for perplexity-agent", () => {
+    const body = {
+      model: "sonar-pro",
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      prompt_cache_key: "pplx-key",
+      prompt_cache_retention: "24h",
+    };
+    stripUnsupportedParams("perplexity-agent", "sonar-pro", body);
+    expect(body).not.toHaveProperty("prompt_cache_key");
+    expect(body).not.toHaveProperty("prompt_cache_retention");
+  });
+
+  it("OpenCodeGoExecutor.prepareRequestCredentials seeds session from clientBody.prompt_cache_key when translated body lacks it", () => {
+    const exec = new OpenCodeGoExecutor();
+    const clientBody = responsesInput({ prompt_cache_key: "client-thread-42" });
+    const translatedBody = openaiResponsesToOpenAIRequest("gpt-5.4", clientBody, true);
+    expect(translatedBody).not.toHaveProperty("prompt_cache_key");
+
+    const creds = exec.prepareRequestCredentials({
+      body: translatedBody,
+      clientBody,
+      credentials: { connectionId: "conn-1" },
+      clientTool: "codex",
+    });
+    const headers = exec.buildHeaders(creds, true, null, "gpt-5.4");
+    const expected = openCodeGoSessionId({
+      credentials: { connectionId: "conn-1" },
+      body: clientBody,
+      clientTool: "codex",
+    });
+    expect(headers[OPENCODE_GO_SESSION_HEADER]).toBe(expected);
   });
 });

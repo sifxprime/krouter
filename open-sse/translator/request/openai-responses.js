@@ -54,13 +54,11 @@ const outputCap = (body) => [body.max_output_tokens, body.max_completion_tokens,
   .find((v) => Number.isFinite(v) && v > 0);
 
 const MAX_PROMPT_CACHE_KEY_LEN = 256;
-const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+const ALLOWED_PROMPT_CACHE_RETENTION = new Set(["in_memory", "24h"]);
 
 function resolvePromptCacheKey(body) {
-  if (isNonEmptyString(body?.prompt_cache_key)) {
-    return body.prompt_cache_key;
-  }
   for (const candidate of [
+    body?.prompt_cache_key,
     body?.session_id,
     body?.conversation_id,
     body?.metadata?.session_id,
@@ -73,6 +71,12 @@ function resolvePromptCacheKey(body) {
     }
   }
   return null;
+}
+
+function resolvePromptCacheRetention(body) {
+  if (typeof body?.prompt_cache_retention !== "string") return null;
+  const trimmed = body.prompt_cache_retention.trim();
+  return ALLOWED_PROMPT_CACHE_RETENTION.has(trimmed) ? trimmed : null;
 }
 
 /**
@@ -253,6 +257,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   delete result.instructions;
   delete result.include;
   delete result.prompt_cache_key;
+  delete result.prompt_cache_retention;
   delete result.store;
   delete result.reasoning;
   // 0.5.113 (upstream e567ba80) — client_metadata is a Responses-API field the
@@ -291,8 +296,9 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
     } else {
       delete out.prompt_cache_key;
     }
-    if (isNonEmptyString(body.prompt_cache_retention)) {
-      out.prompt_cache_retention = body.prompt_cache_retention;
+    const cacheRetention = resolvePromptCacheRetention(body);
+    if (cacheRetention !== null) {
+      out.prompt_cache_retention = cacheRetention;
     } else {
       delete out.prompt_cache_retention;
     }
@@ -430,9 +436,8 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
   // so upstream prompt caching actually keys on the same value across turns.
   const cacheKey = resolvePromptCacheKey(body);
   if (cacheKey !== null) result.prompt_cache_key = cacheKey;
-  if (isNonEmptyString(body.prompt_cache_retention)) {
-    result.prompt_cache_retention = body.prompt_cache_retention;
-  }
+  const cacheRetention = resolvePromptCacheRetention(body);
+  if (cacheRetention !== null) result.prompt_cache_retention = cacheRetention;
 
   return result;
 }

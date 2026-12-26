@@ -132,6 +132,7 @@ export function convertResponsesApiFormat(body) {
   delete result.instructions;
   delete result.include;
   delete result.prompt_cache_key;
+  delete result.prompt_cache_retention;
   delete result.store;
   delete result.reasoning;
 

@@ -54,6 +54,9 @@ const STRIP_RULES = [
   { provider: "groq", dropMessageFields: REPLAYED_REASONING_FIELDS },
   { provider: "mistral", dropMessageFields: REPLAYED_REASONING_FIELDS },
   { provider: "cerebras", dropMessageFields: REPLAYED_REASONING_FIELDS },
+
+  // Perplexity Agent (/v1/responses) rejects OpenAI prompt-cache fields.
+  { provider: "perplexity-agent", drop: ["prompt_cache_key", "prompt_cache_retention"] },
 ];
 
 function matches(rule, model) {

@@ -197,6 +197,7 @@ export class GithubExecutor extends BaseExecutor {
     const headers = this.buildHeaders(credentials, stream);
 
     const transformedBody = openaiToOpenAIResponsesRequest(model, body, stream, credentials);
+    delete transformedBody.prompt_cache_retention;
 
     log?.debug("GITHUB", "Sending translated request to /responses");
 
