@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { compressWithPxpipe, formatPxpipeLog } from "../../open-sse/rtk/pxpipe.js";
+import {
+  compressWithPxpipe,
+  formatPxpipeLog,
+  estimatePromptTokens,
+  DEFAULT_COLLAPSE_HIGH_WATER_TOKENS,
+} from "../../open-sse/rtk/pxpipe.js";
 
 const bigText = "x".repeat(30000);
 const claudeBody = () => ({
@@ -303,6 +308,138 @@ describe("pxpipe live package multi-format integration", () => {
       { minCompressChars: 1000 },
     ]);
     expect(seen[6].options).toEqual({ minCompressChars: 1000 });
+  });
+
+  it("enables history collapse safety valve on implicit-prefix-cache formats when estimated prompt tokens exceed high-water threshold", async () => {
+    const seen = [];
+    const transform = vi.fn(async ({ format, options }) => {
+      seen.push({ format, options });
+      return {
+        applied: true,
+        reason: "applied",
+        body: new TextEncoder().encode(JSON.stringify({ request: { contents: [] } })),
+        info: {
+          compressedChars: 25000,
+          imageCount: 2,
+          imageBytes: 5000,
+          imagePixels: 1500000,
+          imageTokens: 1000,
+          baselineImagedTokens: 6000,
+          nativeInjectedTokens: 40,
+        },
+        cache: { ownsCacheControl: false, markerCount: 0 },
+      };
+    });
+
+    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBeGreaterThanOrEqual(300_000);
+    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBeLessThanOrEqual(350_000);
+
+    // ~10k estimated tokens (~40k chars)
+    const mediumBody = {
+      model: "gemini-4-neon-high",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "a".repeat(40_000) }] }],
+      },
+    };
+    const est = estimatePromptTokens(mediumBody);
+    expect(est).toBeGreaterThanOrEqual(9_500);
+    expect(est).toBeLessThanOrEqual(11_000);
+
+    // 1. Below custom high-water threshold (20k) -> collapseHistory: false
+    const below = await compressWithPxpipe(mediumBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      collapseHighWaterTokens: 20_000,
+      transform,
+    });
+    expect(seen[0].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
+    expect(below.summary.collapseHistory).toBe(false);
+    expect(below.summary.collapseHighWaterTriggered).toBe(false);
+
+    // 2. Above custom high-water threshold (8k) -> safety valve engages
+    const above = await compressWithPxpipe(mediumBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      collapseHighWaterTokens: 8_000,
+      transform,
+    });
+    expect(seen[1].options).toEqual({ minCompressChars: 1000 });
+    expect(above.summary.collapseHistory).toBe(true);
+    expect(above.summary.collapseHighWaterTriggered).toBe(true);
+
+    // 3. Explicit collapseHistory: false ALWAYS overrides the safety valve
+    const forcedOff = await compressWithPxpipe(mediumBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      collapseHistory: false,
+      collapseHighWaterTokens: 8_000,
+      transform,
+    });
+    expect(seen[2].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
+    expect(forcedOff.summary.collapseHistory).toBe(false);
+    expect(forcedOff.summary.collapseHighWaterTriggered).toBe(false);
+
+    // 4. collapseHighWaterTokens: 0 disables the safety valve
+    const valveDisabled = await compressWithPxpipe(mediumBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      collapseHighWaterTokens: 0,
+      transform,
+    });
+    expect(seen[3].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
+    expect(valveDisabled.summary.collapseHighWaterTriggered).toBe(false);
+
+    // 5. Env var KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS configures threshold
+    const prevEnv = process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS;
+    try {
+      process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS = "8000";
+      const envTriggered = await compressWithPxpipe(mediumBody, {
+        enabled: true,
+        format: "gemini",
+        model: "gemini-4-neon-high",
+        minChars: 1000,
+        transform,
+      });
+      expect(seen[4].options).toEqual({ minCompressChars: 1000 });
+      expect(envTriggered.summary.collapseHighWaterTriggered).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS;
+      else process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS = prevEnv;
+    }
+
+    // 6. Base64 inlineData images do NOT falsely trip the high-water text-token valve
+    const screenshotBody = {
+      model: "gemini-4-neon-high",
+      request: {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "Analyze these screenshots " + "z".repeat(4_000) },
+              { inlineData: { mimeType: "image/png", data: "A".repeat(1_600_000) } },
+            ],
+          },
+        ],
+      },
+    };
+    expect(estimatePromptTokens(screenshotBody)).toBeLessThan(10_000);
+    const imgRes = await compressWithPxpipe(screenshotBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      transform,
+    });
+    expect(seen[5].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
+    expect(imgRes.summary.collapseHighWaterTriggered).toBe(false);
   });
 
   it("keeps Antigravity multi-turn prefix byte-identical across turns when pxpipe-proxy is installed", async () => {

@@ -8,6 +8,17 @@ const DEFAULT_MIN_CHARS = 25000;
 // pxpipe's own profitability gate assumes ~4 chars/token; reuse it for the
 // estimated before/after numbers surfaced in stats (marked "estimated" in UI).
 const EST_CHARS_PER_TOKEN = 4;
+// Flat per-image token estimate used by estimatePromptTokens so large base64
+// screenshots do not falsely trip the text-context high-water safety valve.
+const EST_TOKENS_PER_IMAGE = 1500;
+// High-water safety valve (estimated prompt tokens) for implicit-prefix-cache
+// formats (Gemini/Antigravity). Below this threshold, collapseHistory defaults
+// to false so prefix caches stay warm; once a very long session (200+ turns)
+// exceeds it, allow coarse history collapse to prevent unbounded context growth
+// and 400 context-window errors (unless collapseHistory: false was explicitly
+// forced by the caller). Set KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS=0 (or
+// pass collapseHighWaterTokens: 0) to disable auto-collapse.
+export const DEFAULT_COLLAPSE_HIGH_WATER_TOKENS = 320_000;
 
 function bodyChars(body) {
   try {
@@ -19,6 +30,69 @@ function bodyChars(body) {
 
 function estTokens(chars) {
   return Math.round(chars / EST_CHARS_PER_TOKEN);
+}
+
+// Estimate prompt tokens while discounting raw base64 media payloads (which
+// bill by pixels/tiles, not base64 byte length) so screenshot-heavy short
+// sessions do not prematurely trip the high-water collapse safety valve.
+export function estimatePromptTokens(body) {
+  if (!body || typeof body !== "object") return 0;
+  let textChars = 0;
+  let imageCount = 0;
+  const stack = [body];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node == null) continue;
+    if (typeof node === "string") {
+      if (node.startsWith("data:") && node.includes(";base64,")) {
+        imageCount++;
+      } else {
+        textChars += node.length;
+      }
+      continue;
+    }
+    if (typeof node !== "object") {
+      textChars += String(node).length;
+      continue;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) stack.push(node[i]);
+      continue;
+    }
+    // Gemini inlineData / inline_data or Anthropic image/document source with base64 data
+    const inline = node.inlineData || node.inline_data;
+    if (inline && typeof inline === "object" && typeof inline.data === "string") {
+      imageCount++;
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "inlineData" || k === "inline_data") continue;
+        textChars += k.length;
+        stack.push(v);
+      }
+      continue;
+    }
+    if ((node.type === "image" || node.type === "document") && node.source && typeof node.source.data === "string") {
+      imageCount++;
+      continue;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      textChars += k.length + 3;
+      stack.push(v);
+    }
+  }
+  return Math.round(textChars / EST_CHARS_PER_TOKEN) + imageCount * EST_TOKENS_PER_IMAGE;
+}
+
+function resolveCollapseHighWaterTokens(optValue) {
+  if (optValue !== undefined && optValue !== null) {
+    const n = Number(optValue);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  const envRaw = process.env.KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS;
+  if (envRaw !== undefined && envRaw !== "") {
+    const n = Number(envRaw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return DEFAULT_COLLAPSE_HIGH_WATER_TOKENS;
 }
 
 function skipped(reason, extra = {}) {
@@ -52,7 +126,7 @@ const IMPLICIT_PREFIX_CACHE_FORMATS = new Set([
 // OpenAI Chat/Responses). Returns { body: <new body object> | null, summary }.
 // opts.transform is injected by the host (src side) so open-sse stays free of
 // filesystem/install concerns and remains usable standalone.
-export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform, collapseHistory } = {}) {
+export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform, collapseHistory, collapseHighWaterTokens } = {}) {
   if (!enabled) return skipped("disabled");
   if (typeof transform !== "function") return skipped("not_installed");
   if (!body) return skipped("missing_body");
@@ -68,9 +142,18 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   try {
     const encoded = new TextEncoder().encode(JSON.stringify(body));
     const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
-    const effectiveCollapseHistory = typeof collapseHistory === "boolean"
-      ? collapseHistory
-      : !IMPLICIT_PREFIX_CACHE_FORMATS.has(format);
+    let effectiveCollapseHistory;
+    let collapseHighWaterTriggered = false;
+    if (typeof collapseHistory === "boolean") {
+      effectiveCollapseHistory = collapseHistory;
+    } else if (!IMPLICIT_PREFIX_CACHE_FORMATS.has(format)) {
+      effectiveCollapseHistory = true;
+    } else {
+      const highWater = resolveCollapseHighWaterTokens(collapseHighWaterTokens);
+      const promptTokensEst = estimatePromptTokens(body);
+      collapseHighWaterTriggered = highWater > 0 && promptTokensEst >= highWater;
+      effectiveCollapseHistory = collapseHighWaterTriggered;
+    }
     const transformOptions = effectiveCollapseHistory
       ? { minCompressChars: threshold }
       : { minCompressChars: threshold, collapseHistory: false };
@@ -118,6 +201,8 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
       tokensAfterEst: estTokens(untouchedChars) + imageTokensEst + nativeInjected,
       durationMs: Date.now() - startedAt,
       cacheOwnsControl: result.cache?.ownsCacheControl === true,
+      collapseHistory: effectiveCollapseHistory,
+      collapseHighWaterTriggered,
     };
     summary.tokensSavedEst = Math.max(0, summary.tokensBeforeEst - summary.tokensAfterEst);
     summary.savedPct = summary.tokensBeforeEst > 0
