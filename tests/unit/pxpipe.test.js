@@ -3,7 +3,10 @@ import {
   compressWithPxpipe,
   formatPxpipeLog,
   estimatePromptTokens,
+  resolveTimeoutMs,
   DEFAULT_COLLAPSE_HIGH_WATER_TOKENS,
+  DEFAULT_TIMEOUT_MS,
+  MAX_DYNAMIC_TIMEOUT_MS,
 } from "../../open-sse/rtk/pxpipe.js";
 
 const bigText = "x".repeat(30000);
@@ -331,8 +334,7 @@ describe("pxpipe live package multi-format integration", () => {
       };
     });
 
-    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBeGreaterThanOrEqual(300_000);
-    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBeLessThanOrEqual(350_000);
+    expect(DEFAULT_COLLAPSE_HIGH_WATER_TOKENS).toBe(900_000);
 
     // ~10k estimated tokens (~40k chars)
     const mediumBody = {
@@ -440,6 +442,97 @@ describe("pxpipe live package multi-format integration", () => {
     });
     expect(seen[5].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
     expect(imgRes.summary.collapseHighWaterTriggered).toBe(false);
+
+    // 7. Long 1.88M-char Gemini 4 session with compressible tool results + thoughtSignatures
+    //    estimates post-compression tokens (~180k-200k), well below 900k -> no premature collapse.
+    const toolContents = [];
+    for (let i = 0; i < 30; i++) {
+      toolContents.push({
+        role: "model",
+        parts: [{ functionCall: { name: "run_command", args: { cmd: `step ${i}` } }, thoughtSignature: "S".repeat(4_000) }],
+      });
+      toolContents.push({
+        role: "user",
+        parts: [{ functionResponse: { name: "run_command", response: { output: "x".repeat(50_000) } } }],
+      });
+    }
+    toolContents.push({ role: "user", parts: [{ text: "q".repeat(260_000) }] });
+    const longSessionBody = { model: "gemini-4-neon-high", request: { contents: toolContents } };
+    const longEst = estimatePromptTokens(longSessionBody);
+    expect(longEst).toBeGreaterThan(100_000);
+    expect(longEst).toBeLessThan(220_000);
+    const longRes = await compressWithPxpipe(longSessionBody, {
+      enabled: true,
+      format: "antigravity",
+      model: "gemini-4-neon-high",
+      minChars: 1000,
+      transform,
+    });
+    expect(seen[6].options).toEqual({ minCompressChars: 1000, collapseHistory: false });
+    expect(longRes.summary.collapseHighWaterTriggered).toBe(false);
+
+    // 8. Exact-text tools (read_file / namespaced view_file) and >10-page tool results
+    //    are NOT imaged in-place, so estimatePromptTokens keeps their raw text token cost.
+    const exactToolBody = {
+      request: {
+        contents: [
+          { role: "user", parts: [{ functionResponse: { name: "read_file", response: { content: "r".repeat(40_000) } } }] },
+          { role: "user", parts: [{ functionResponse: { name: "mcp:view_file", response: { content: "v".repeat(40_000) } } }] },
+          { role: "user", parts: [{ functionResponse: { name: "run_command", response: { output: "o".repeat(300_000) } } }] },
+        ],
+      },
+    };
+    expect(estimatePromptTokens(exactToolBody)).toBeGreaterThanOrEqual(90_000);
+  });
+
+  it("scales pxpipe timeout dynamically for large payloads while respecting explicit and env overrides", async () => {
+    const prevEnv = process.env.KROUTER_PXPIPE_TIMEOUT_MS;
+    try {
+      delete process.env.KROUTER_PXPIPE_TIMEOUT_MS;
+
+      // <= 500k chars -> base 15s
+      expect(resolveTimeoutMs(100_000)).toBe(DEFAULT_TIMEOUT_MS);
+      expect(resolveTimeoutMs(500_000)).toBe(DEFAULT_TIMEOUT_MS);
+
+      // 1M, 2M, 3M chars scale up smoothly; 4M chars caps at 60s
+      expect(resolveTimeoutMs(1_000_000)).toBe(22_500);
+      expect(resolveTimeoutMs(2_000_000)).toBe(37_500);
+      expect(resolveTimeoutMs(3_000_000)).toBe(52_500);
+      expect(resolveTimeoutMs(4_000_000)).toBe(MAX_DYNAMIC_TIMEOUT_MS);
+
+      // Default settingsRepo value (15000) still allows dynamic scaling on large payloads
+      expect(resolveTimeoutMs(2_000_000, DEFAULT_TIMEOUT_MS)).toBe(37_500);
+
+      // Explicit non-default caller timeoutMs always wins
+      expect(resolveTimeoutMs(4_000_000, 50)).toBe(50);
+      expect(resolveTimeoutMs(4_000_000, 25_000)).toBe(25_000);
+
+      // KROUTER_PXPIPE_TIMEOUT_MS overrides default/dynamic scaling (including hard 15s cap)
+      process.env.KROUTER_PXPIPE_TIMEOUT_MS = "15000";
+      expect(resolveTimeoutMs(4_000_000)).toBe(15_000);
+      expect(resolveTimeoutMs(4_000_000, DEFAULT_TIMEOUT_MS)).toBe(15_000);
+      // Explicit non-default caller override still wins over env
+      expect(resolveTimeoutMs(4_000_000, 50)).toBe(50);
+
+      process.env.KROUTER_PXPIPE_TIMEOUT_MS = "45000";
+      expect(resolveTimeoutMs(100_000)).toBe(45_000);
+    } finally {
+      if (prevEnv === undefined) delete process.env.KROUTER_PXPIPE_TIMEOUT_MS;
+      else process.env.KROUTER_PXPIPE_TIMEOUT_MS = prevEnv;
+    }
+
+    // compressWithPxpipe surfaces the effective timeoutMs in timeout summaries
+    const never = () => new Promise(() => {});
+    const { body, summary } = await compressWithPxpipe(claudeBody(), {
+      enabled: true,
+      format: "claude",
+      minChars: 1000,
+      timeoutMs: 40,
+      transform: never,
+    });
+    expect(body).toBeNull();
+    expect(summary.reason).toBe("timeout");
+    expect(summary.timeoutMs).toBe(40);
   });
 
   it("keeps Antigravity multi-turn prefix byte-identical across turns when pxpipe-proxy is installed", async () => {

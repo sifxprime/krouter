@@ -3,42 +3,101 @@
 // any error/timeout returns { body: null, summary } and leaves the request untouched.
 import { FORMATS } from "../translator/formats.js";
 
-const DEFAULT_TIMEOUT_MS = 15000;
+export const DEFAULT_TIMEOUT_MS = 15_000;
+export const MAX_DYNAMIC_TIMEOUT_MS = 60_000;
+export const TIMEOUT_SCALE_START_CHARS = 500_000;
+export const TIMEOUT_EXTRA_MS_PER_1M_CHARS = 15_000;
 const DEFAULT_MIN_CHARS = 25000;
 // pxpipe's own profitability gate assumes ~4 chars/token; reuse it for the
 // estimated before/after numbers surfaced in stats (marked "estimated" in UI).
 const EST_CHARS_PER_TOKEN = 4;
 // Flat per-image token estimate used by estimatePromptTokens so large base64
-// screenshots do not falsely trip the text-context high-water safety valve.
+// screenshots and compressible tool results do not falsely trip the high-water
+// safety valve.
 const EST_TOKENS_PER_IMAGE = 1500;
-// High-water safety valve (estimated prompt tokens) for implicit-prefix-cache
-// formats (Gemini/Antigravity). Below this threshold, collapseHistory defaults
-// to false so prefix caches stay warm; once a very long session (200+ turns)
-// exceeds it, allow coarse history collapse to prevent unbounded context growth
-// and 400 context-window errors (unless collapseHistory: false was explicitly
+// Matches pxpipe-proxy's compressGoogleToolResults thresholds so
+// estimatePromptTokens reflects post-compression token cost for tool outputs
+// that pxpipe will image in-place without requiring collapseHistory.
+const TOOL_RESULT_MIN_CHARS = 4500;
+const TOOL_RESULT_CHARS_PER_IMAGE = 28_080;
+const TOOL_RESULT_MAX_IMAGES = 10;
+const TOOL_RESULT_MAX_COMPRESSIBLE_CHARS = TOOL_RESULT_CHARS_PER_IMAGE * TOOL_RESULT_MAX_IMAGES;
+const TOOL_RESULT_POINTER_TOKENS = 100;
+const TOOL_RESULT_TEXT_KEYS = ["content", "output", "result", "error"];
+const EXACT_TEXT_TOOL_NAMES = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "file_read",
+  "get_file_contents",
+]);
+// High-water safety valve (estimated post-compression prompt tokens) for
+// implicit-prefix-cache formats (Gemini/Antigravity, 1M context window). Below
+// this threshold, collapseHistory defaults to false so prefix caches stay warm;
+// once a session nears the 1M window, allow coarse history collapse to prevent
+// 400 context-window errors (unless collapseHistory: false was explicitly
 // forced by the caller). Set KROUTER_PXPIPE_COLLAPSE_HIGH_WATER_TOKENS=0 (or
 // pass collapseHighWaterTokens: 0) to disable auto-collapse.
-export const DEFAULT_COLLAPSE_HIGH_WATER_TOKENS = 320_000;
+export const DEFAULT_COLLAPSE_HIGH_WATER_TOKENS = 900_000;
+
+function isExactTextToolName(name) {
+  if (typeof name !== "string" || !name) return false;
+  const bare = name.includes(":") ? name.slice(name.lastIndexOf(":") + 1) : name;
+  return EXACT_TEXT_TOOL_NAMES.has(bare.toLowerCase());
+}
+
+function serializeBody(body) {
+  try {
+    return JSON.stringify(body) || "";
+  } catch {
+    return "";
+  }
+}
 
 function bodyChars(body) {
-  try {
-    return JSON.stringify(body)?.length || 0;
-  } catch {
-    return 0;
-  }
+  return serializeBody(body).length;
 }
 
 function estTokens(chars) {
   return Math.round(chars / EST_CHARS_PER_TOKEN);
 }
 
-// Estimate prompt tokens while discounting raw base64 media payloads (which
-// bill by pixels/tiles, not base64 byte length) so screenshot-heavy short
-// sessions do not prematurely trip the high-water collapse safety valve.
+// Resolve transform timeout budget (ms).
+// Precedence:
+// 1. Explicit caller timeoutMs when set to a non-default positive value.
+// 2. KROUTER_PXPIPE_TIMEOUT_MS env override when set to a positive number.
+// 3. Dynamic scaling from DEFAULT_TIMEOUT_MS (15s) up to MAX_DYNAMIC_TIMEOUT_MS
+//    (60s) for large payloads (>500k chars) to prevent fail-open double cache
+//    busts on 1M-4M-char requests. Note: callers that forward the default
+//    settingsRepo value (15000) still get dynamic scaling on large payloads;
+//    set KROUTER_PXPIPE_TIMEOUT_MS=15000 to enforce a hard 15s cap.
+export function resolveTimeoutMs(originalChars, optTimeoutMs) {
+  const opt = optTimeoutMs !== undefined && optTimeoutMs !== null ? Number(optTimeoutMs) : NaN;
+  if (Number.isFinite(opt) && opt > 0 && opt !== DEFAULT_TIMEOUT_MS) {
+    return opt;
+  }
+  const envRaw = process.env.KROUTER_PXPIPE_TIMEOUT_MS;
+  if (envRaw !== undefined && envRaw !== "") {
+    const envVal = Number(envRaw);
+    if (Number.isFinite(envVal) && envVal > 0) return envVal;
+  }
+  const chars = Math.max(0, Number(originalChars) || 0);
+  if (chars <= TIMEOUT_SCALE_START_CHARS) return DEFAULT_TIMEOUT_MS;
+  const extraMs = Math.round(
+    ((chars - TIMEOUT_SCALE_START_CHARS) / 1_000_000) * TIMEOUT_EXTRA_MS_PER_1M_CHARS
+  );
+  return Math.min(MAX_DYNAMIC_TIMEOUT_MS, DEFAULT_TIMEOUT_MS + extraMs);
+}
+
+// Estimate post-compression prompt tokens while discounting raw base64 media
+// payloads, opaque Gemini thoughtSignature replay tokens, and large tool-result
+// payloads that pxpipe will image in-place, so 75k-150k billed prompts do not
+// prematurely trip the high-water collapse safety valve.
 export function estimatePromptTokens(body) {
   if (!body || typeof body !== "object") return 0;
   let textChars = 0;
   let imageCount = 0;
+  let extraTokens = 0;
   const stack = [body];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -65,6 +124,7 @@ export function estimatePromptTokens(body) {
       imageCount++;
       for (const [k, v] of Object.entries(node)) {
         if (k === "inlineData" || k === "inline_data") continue;
+        if ((k === "thoughtSignature" || k === "thought_signature") && typeof v === "string") continue;
         textChars += k.length;
         stack.push(v);
       }
@@ -74,12 +134,54 @@ export function estimatePromptTokens(body) {
       imageCount++;
       continue;
     }
+    // Gemini functionResponse payloads that compressGoogleToolResults will image
+    // in-place (non-exact-text tools, >=4500 chars, <=10 image pages, no parts yet).
+    const fr = node.functionResponse;
+    if (fr && typeof fr === "object" && !Array.isArray(fr)) {
+      const resp = fr.response;
+      const hasParts = Array.isArray(fr.parts) && fr.parts.length > 0;
+      const compressibleKey =
+        !hasParts &&
+        !isExactTextToolName(fr.name) &&
+        resp &&
+        typeof resp === "object" &&
+        !Array.isArray(resp)
+          ? TOOL_RESULT_TEXT_KEYS.find(
+              (k) =>
+                typeof resp[k] === "string" &&
+                resp[k].length >= TOOL_RESULT_MIN_CHARS &&
+                resp[k].length <= TOOL_RESULT_MAX_COMPRESSIBLE_CHARS
+            )
+          : undefined;
+      if (compressibleKey) {
+        imageCount += Math.ceil(resp[compressibleKey].length / TOOL_RESULT_CHARS_PER_IMAGE);
+        extraTokens += TOOL_RESULT_POINTER_TOKENS;
+        for (const [k, v] of Object.entries(resp)) {
+          if (k === compressibleKey) continue;
+          textChars += k.length + 3;
+          stack.push(v);
+        }
+        for (const [k, v] of Object.entries(fr)) {
+          if (k === "response") continue;
+          textChars += k.length + 3;
+          stack.push(v);
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "functionResponse") continue;
+          if ((k === "thoughtSignature" || k === "thought_signature") && typeof v === "string") continue;
+          textChars += k.length + 3;
+          stack.push(v);
+        }
+        continue;
+      }
+    }
     for (const [k, v] of Object.entries(node)) {
+      if ((k === "thoughtSignature" || k === "thought_signature") && typeof v === "string") continue;
       textChars += k.length + 3;
       stack.push(v);
     }
   }
-  return Math.round(textChars / EST_CHARS_PER_TOKEN) + imageCount * EST_TOKENS_PER_IMAGE;
+  return Math.round(textChars / EST_CHARS_PER_TOKEN) + imageCount * EST_TOKENS_PER_IMAGE + extraTokens;
 }
 
 function resolveCollapseHighWaterTokens(optValue) {
@@ -133,15 +235,16 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   if (!SUPPORTED_PXPIPE_FORMATS.has(format)) return skipped("unsupported_format", { detail: format });
 
   const startedAt = Date.now();
-  const originalChars = bodyChars(body);
+  const rawJson = serializeBody(body);
+  const originalChars = rawJson.length;
   const threshold = Number(minChars) > 0 ? Number(minChars) : DEFAULT_MIN_CHARS;
   if (originalChars < threshold) {
     return skipped("below_threshold", { originalChars, threshold });
   }
 
   try {
-    const encoded = new TextEncoder().encode(JSON.stringify(body));
-    const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
+    const encoded = new TextEncoder().encode(rawJson);
+    const budget = resolveTimeoutMs(originalChars, timeoutMs);
     let effectiveCollapseHistory;
     let collapseHighWaterTriggered = false;
     if (typeof collapseHistory === "boolean") {
@@ -160,6 +263,7 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
         : { minCompressChars: threshold, collapseHistory: effectiveCollapseHistory };
     // Transform is local CPU work and can't be aborted; race a timer and discard
     // the result if it loses (input body is never mutated).
+    let timer;
     const result = await Promise.race([
       transform({
         body: encoded,
@@ -167,9 +271,13 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
         format,
         options: transformOptions,
       }),
-      new Promise((resolve) => setTimeout(() => resolve(null), budget)),
-    ]);
-    if (!result) return skipped("timeout", { originalChars, durationMs: Date.now() - startedAt });
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), budget);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+    if (!result) return skipped("timeout", { originalChars, timeoutMs: budget, durationMs: Date.now() - startedAt });
     if (!result.applied) {
       return skipped(result.reason || "passthrough", {
         detail: result.detail,
