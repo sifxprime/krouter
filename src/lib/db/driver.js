@@ -4,6 +4,29 @@ import { stripNullBytes } from "./helpers/nullBytes.js";
 // Use global to survive Next.js dev hot-reload (module state resets on reload)
 if (!global._dbAdapter) global._dbAdapter = { instance: null, initPromise: null, logged: false };
 const state = global._dbAdapter;
+const preCloseHooks = (globalThis.__krouterDbPreCloseHooks ??= new Set());
+
+/**
+ * Register a synchronous hook to run immediately BEFORE any SQLite adapter
+ * checkpoints/persists and closes on shutdown or explicit close().
+ * Returns an unregister function.
+ */
+export function registerPreCloseHook(fn) {
+  if (typeof fn !== "function") return () => {};
+  preCloseHooks.add(fn);
+  return () => {
+    preCloseHooks.delete(fn);
+  };
+}
+
+/**
+ * Invoke all registered pre-close hooks (best-effort, fail-open).
+ */
+export function runPreCloseHooks() {
+  for (const fn of [...preCloseHooks]) {
+    try { fn(); } catch { /* best effort */ }
+  }
+}
 
 async function tryBunSqlite() {
   // Bun runtime only — built-in, no install needed

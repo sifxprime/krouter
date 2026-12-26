@@ -69,6 +69,11 @@ export {
   saveRequestDetail, getRequestDetails, getRequestDetailById,
 } from "./repos/requestDetailsRepo.js";
 
+// Conversation sticky bindings
+export {
+  createStickyBindingsStore, defaultStickyBindingsStore, ensureStickyBindingsHydrated,
+} from "./repos/stickyBindingsRepo.js";
+
 // Export/import full DB
 export async function exportDb() {
   const db = await getAdapter();

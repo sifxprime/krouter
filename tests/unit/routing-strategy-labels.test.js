@@ -97,10 +97,12 @@ describe("the default routing strategy is labelled as what it runs", () => {
 });
 
 describe("the help text matches how each strategy treats a conversation", () => {
-  it("round robin says conversations are not pinned (0.5.93)", () => {
+  it("round robin enforces stickyRoundRobinLimit (0 = full conversation pin, >=1 = rotate after N calls)", () => {
     const chat = read("src/sse/handlers/chat.js");
-    expect(chat).toContain("!userWantsRoundRobin && conversationFingerprint");
-    expect(routingSection()).toContain("Conversations are not pinned to one account.");
+    expect(chat).toContain("getEffectiveStickyRoundRobinLimit(settings, provider)");
+    expect(chat).toContain("getStickyConnection(conversationFingerprint, { maxUses: roundRobinStickyLimit })");
+    expect(routingSection()).toContain("Active conversations stay pinned up to that limit before rotating.");
+    expect(routingSection()).toContain("new conversations rotate 1-per-account.");
   });
 
   it("the other strategies say a conversation keeps its account", () => {

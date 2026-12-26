@@ -319,7 +319,8 @@ export default function ProviderDetailPage() {
       // Load per-provider strategy override
       const override = (settingsData.providerStrategies || {})[providerId] || {};
       setProviderStrategy(override.fallbackStrategy || null);
-      setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
+      const defaultSticky = providerId === "antigravity" ? "0" : "1";
+      setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : defaultSticky);
       setModelTransports((settingsData.providerModelTransports || {})[providerId] || {});
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
@@ -379,7 +380,8 @@ export default function ProviderDetailPage() {
       const override = {};
       if (strategy) override.fallbackStrategy = strategy;
       if (strategy === "round-robin" && stickyLimit !== "") {
-        override.stickyRoundRobinLimit = Number(stickyLimit) || 3;
+        const parsed = Number(stickyLimit);
+        override.stickyRoundRobinLimit = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 3;
       }
 
       const updated = { ...current };
@@ -401,8 +403,9 @@ export default function ProviderDetailPage() {
 
   const handleRoundRobinToggle = (enabled) => {
     const strategy = enabled ? "round-robin" : null;
-    const sticky = enabled ? (providerStickyLimit || "1") : providerStickyLimit;
-    if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
+    const defaultSticky = providerId === "antigravity" ? "0" : "1";
+    const sticky = enabled ? (providerStickyLimit !== "" ? providerStickyLimit : defaultSticky) : providerStickyLimit;
+    if (enabled && providerStickyLimit === "") setProviderStickyLimit(defaultSticky);
     setProviderStrategy(strategy);
     saveProviderStrategy(strategy, sticky);
   };
@@ -1631,10 +1634,11 @@ export default function ProviderDetailPage() {
                     <span className="text-xs text-text-muted">Sticky:</span>
                     <input
                       type="number"
-                      min={1}
+                      min={0}
                       value={providerStickyLimit}
                       onChange={(e) => handleStickyLimitChange(e.target.value)}
-                      placeholder="1"
+                      placeholder={providerId === "antigravity" ? "0" : "1"}
+                      title="0 = pin full conversation for prompt cache; >=1 = rotate after N calls"
                       className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
                     />
                   </div>

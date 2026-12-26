@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import initSqlJs from "sql.js";
 import { PRAGMA_SQL } from "../schema.js";
+import { runPreCloseHooks } from "../driver.js";
 
 let SQL = null;
 
@@ -99,14 +100,22 @@ export async function createSqlJsAdapter(filePath) {
     }
   }
 
+  let closed = false;
   function close() {
+    if (closed) return;
+    closed = true;
+    runPreCloseHooks();
     if (saveTimer) clearTimeout(saveTimer);
     if (dirty) persist();
     db.close();
   }
 
   // Flush on shutdown
-  const flush = () => { if (dirty) try { persist(); } catch {} };
+  const flush = () => {
+    if (closed) return;
+    runPreCloseHooks();
+    if (dirty) try { persist(); } catch {}
+  };
   process.on("beforeExit", flush);
   process.on("SIGINT", flush);
   process.on("SIGTERM", flush);
