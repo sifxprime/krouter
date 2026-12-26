@@ -28,7 +28,11 @@ import {
   flushFingerprintBindingsSync,
   resetFingerprintBindings,
 } from "../../open-sse/services/sessionManager.js";
-import { createStickyBindingsStore } from "../../src/lib/db/repos/stickyBindingsRepo.js";
+import {
+  createStickyBindingsStore,
+  ensureStickyBindingsHydrated,
+} from "../../src/lib/db/repos/stickyBindingsRepo.js";
+import { registerPreCloseHook } from "../../src/lib/db/driver.js";
 import { createNodeSqliteAdapter } from "../../src/lib/db/adapters/nodeSqliteAdapter.js";
 import {
   PROVIDER_DEFAULT_STICKY_LIMIT,
@@ -612,5 +616,221 @@ describe("sticky bindings SQLite persistence across restarts", () => {
     bindConversationConnection("fp-broken-db-2", "acct-live-2");
     expect(flushFingerprintBindingsSync()).toBe(false);
     expect(getStickyConnection("fp-broken-db-2")).toBe("acct-live-2");
+  });
+
+  it("pre-close hook flushes buffered bindings BEFORE db.close() runs", async () => {
+    const dbPath = path.join(tmpDir, "pre-close.sqlite");
+    const adapter = await openTempSqliteAdapter(dbPath);
+    const store = createStickyBindingsStore(adapter);
+    // Long debounce so writes stay buffered in memory until adapter.close() triggers pre-close hooks
+    setFingerprintPersistence(store, { flushDebounceMs: 60_000 });
+    const unregister = registerPreCloseHook(flushFingerprintBindingsSync);
+    try {
+      bindConversationConnection("fp-pre-close", "acct-flushed-before-close");
+      // Not flushed yet (table doesn't even exist or has 0 rows)
+      adapter.close();
+
+      // Reopen the SQLite file to prove the pre-close hook flushed BEFORE db.close()
+      const reopened = await openTempSqliteAdapter(dbPath);
+      try {
+        const rows = reopened.all(`SELECT fingerprint, connectionId FROM stickyBindings`);
+        expect(rows).toEqual([
+          { fingerprint: "fp-pre-close", connectionId: "acct-flushed-before-close" },
+        ]);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  it("does NOT resurrect bindings cleared via clearStickyConnection before or during slow async hydration", async () => {
+    const now = Date.now();
+    // 1. Clear fp-pre-clear BEFORE persistence store is even attached
+    clearStickyConnection("fp-pre-clear");
+
+    let releaseLoad;
+    const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+    const flushedBatches = [];
+    const slowStore = {
+      loadActive: vi.fn(async () => {
+        await loadGate;
+        return [
+          { fingerprint: "fp-pre-clear", connectionId: "acct-dead-1", lastUsed: now - 1000, useCount: 1 },
+          { fingerprint: "fp-mid-clear", connectionId: "acct-dead-2", lastUsed: now - 1000, useCount: 2 },
+          { fingerprint: "fp-keep", connectionId: "acct-alive", lastUsed: now - 1000, useCount: 1 },
+        ];
+      }),
+      flushBatch: vi.fn(async (batch) => {
+        flushedBatches.push(batch);
+      }),
+    };
+
+    setFingerprintPersistence(slowStore, { flushDebounceMs: 60_000 });
+
+    // Start hydration (in flight, blocked on loadGate)
+    const hydratePromise = hydrateFingerprintBindings(now);
+
+    // 2. Clear fp-mid-clear WHILE hydration is in flight
+    clearStickyConnection("fp-mid-clear");
+
+    // 3. Call flushFingerprintBindings while hydration is still in flight — must defer until hydration settles
+    let flushResolvedBeforeHydrate = false;
+    let hydrateDone = false;
+    const flushPromise = flushFingerprintBindings().then((res) => {
+      if (!hydrateDone) flushResolvedBeforeHydrate = true;
+      return res;
+    });
+
+    // Release slow hydration
+    releaseLoad();
+    const hydrateRes = await hydratePromise;
+    hydrateDone = true;
+    await flushPromise;
+
+    expect(flushResolvedBeforeHydrate).toBe(false);
+    expect(hydrateRes.hydrated).toBe(1);
+    expect(getStickyConnection("fp-pre-clear")).toBeNull();
+    expect(getStickyConnection("fp-mid-clear")).toBeNull();
+    expect(getStickyConnection("fp-keep")).toBe("acct-alive");
+
+    // Flush any delete queued for fp-pre-clear during doHydrate
+    await flushFingerprintBindings();
+    const allDeleted = flushedBatches.flatMap((b) => b.deletes || []);
+    expect(allDeleted).toContain("fp-pre-clear");
+    expect(allDeleted).toContain("fp-mid-clear");
+  });
+
+  it("resets initPromise on transient loadActive error and retries successfully on the next call", async () => {
+    const now = Date.now();
+    let attempts = 0;
+    const flakyStore = {
+      loadActive: vi.fn(async () => {
+        attempts++;
+        if (attempts === 1) throw new Error("SQLITE_BUSY: transient lock");
+        return [
+          { fingerprint: "fp-retry-ok", connectionId: "acct-recovered", lastUsed: now - 500, useCount: 3 },
+        ];
+      }),
+      flushBatch: vi.fn(async () => {}),
+    };
+
+    const prevInit = global.__stickyBindingsInit;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      setFingerprintPersistence(flakyStore, { flushDebounceMs: 60_000 });
+      global.__stickyBindingsInit = { wired: true, initPromise: null };
+
+      // First attempt fails transiently -> logs warning and resets initPromise to null
+      const res1 = await ensureStickyBindingsHydrated({ force: true });
+      expect(res1.hydrated).toBe(0);
+      expect(res1.error).toBeInstanceOf(Error);
+      expect(global.__stickyBindingsInit.initPromise).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("[StickyBindings] hydration skipped"));
+
+      // Second attempt retries and succeeds
+      const res2 = await ensureStickyBindingsHydrated({ force: true });
+      expect(res2.hydrated).toBe(1);
+      expect(res2.error).toBeUndefined();
+      expect(attempts).toBe(2);
+      expect(getStickyConnection("fp-retry-ok")).toBe("acct-recovered");
+    } finally {
+      warnSpy.mockRestore();
+      global.__stickyBindingsInit = prevInit;
+    }
+  });
+
+  it("re-queues failed flushBatch mutations without overwriting newer writes and succeeds on next flush", async () => {
+    let asyncAttempts = 0;
+    let syncAttempts = 0;
+    const persisted = new Map();
+
+    const flakyStore = {
+      loadActive: vi.fn(async () => []),
+      flushBatch: vi.fn(async (batch) => {
+        asyncAttempts++;
+        if (asyncAttempts === 1) {
+          // Simulate a newer mutation arriving while the failing flush is in flight
+          bindConversationConnection("fp-requeue-b", "acct-newer");
+          throw new Error("SQLITE_BUSY");
+        }
+        for (const row of batch.upserts) persisted.set(row.fingerprint, row.connectionId);
+        for (const fp of batch.deletes) persisted.delete(fp);
+      }),
+      flushBatchSync: vi.fn((batch) => {
+        syncAttempts++;
+        if (syncAttempts === 1) throw new Error("SQLITE_BUSY_SYNC");
+        for (const row of batch.upserts) persisted.set(row.fingerprint, row.connectionId);
+        for (const fp of batch.deletes) persisted.delete(fp);
+        return true;
+      }),
+    };
+
+    setFingerprintPersistence(flakyStore, { flushDebounceMs: 60_000 });
+
+    bindConversationConnection("fp-requeue-a", "acct-a");
+    bindConversationConnection("fp-requeue-b", "acct-stale");
+
+    // 1. Async flush fails transiently -> re-queues fp-requeue-a, keeps newer acct-newer for fp-requeue-b
+    const failRes = await flushFingerprintBindings();
+    expect(failRes.flushed).toBe(false);
+
+    // 2. Next async flush succeeds with both mutations intact
+    const okRes = await flushFingerprintBindings();
+    expect(okRes.flushed).toBe(true);
+    expect(persisted.get("fp-requeue-a")).toBe("acct-a");
+    expect(persisted.get("fp-requeue-b")).toBe("acct-newer");
+
+    // 3. Sync flush fails transiently -> re-queues fp-requeue-sync, then succeeds on retry
+    bindConversationConnection("fp-requeue-sync", "acct-sync");
+    expect(flushFingerprintBindingsSync()).toBe(false);
+    expect(flushFingerprintBindingsSync()).toBe(true);
+    expect(persisted.get("fp-requeue-sync")).toBe("acct-sync");
+  });
+
+  it("persists deletions when hydration overflow triggers LRU eviction", async () => {
+    const baseNow = 1_770_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      const store = createStickyBindingsStore(dbAdapter);
+      // Seed MAX_FINGERPRINT_BINDINGS rows directly into SQLite (oldest are fp-db-0, fp-db-1)
+      const seedUpserts = [];
+      for (let i = 0; i < MAX_FINGERPRINT_BINDINGS; i++) {
+        seedUpserts.push({
+          fingerprint: `fp-db-${i}`,
+          connectionId: `acct-${i % 5}`,
+          lastUsed: baseNow + i,
+          useCount: 1,
+        });
+      }
+      await store.flushBatch({ upserts: seedUpserts, deletes: [] });
+
+      // Start fresh in-memory state, attach store, add 2 newer in-memory bindings BEFORE hydration
+      resetFingerprintBindings();
+      setFingerprintPersistence(store, { flushDebounceMs: 60_000 });
+      const hydrateNow = baseNow + MAX_FINGERPRINT_BINDINGS + 5000;
+      nowSpy.mockReturnValue(hydrateNow);
+      bindConversationConnection("fp-live-1", "acct-live");
+      bindConversationConnection("fp-live-2", "acct-live");
+
+      // Hydrate: 2000 DB rows + 2 live rows = 2002 > MAX_FINGERPRINT_BINDINGS (2000) -> evicts fp-db-0 & fp-db-1
+      await hydrateFingerprintBindings(hydrateNow);
+      expect(getStickyBindingCount()).toBe(MAX_FINGERPRINT_BINDINGS);
+      expect(getStickyConnection("fp-db-0")).toBeNull();
+      expect(getStickyConnection("fp-db-1")).toBeNull();
+
+      // Flush and verify SQLite itself evicted fp-db-0 and fp-db-1
+      await flushFingerprintBindings();
+      const remaining = dbAdapter.all(`SELECT fingerprint FROM stickyBindings`);
+      const remainingSet = new Set(remaining.map((r) => r.fingerprint));
+      expect(remaining.length).toBe(MAX_FINGERPRINT_BINDINGS);
+      expect(remainingSet.has("fp-db-0")).toBe(false);
+      expect(remainingSet.has("fp-db-1")).toBe(false);
+      expect(remainingSet.has("fp-live-1")).toBe(true);
+      expect(remainingSet.has("fp-live-2")).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

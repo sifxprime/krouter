@@ -1,11 +1,12 @@
 // SQLite persistence store for conversation sticky bindings (fingerprintBindings).
 // Survives kRouter restarts so active conversations keep their upstream prompt
 // cache warm instead of flipping accounts under round-robin.
-import { getAdapter, getAdapterSync } from "../driver.js";
+import { getAdapter, getAdapterSync, registerPreCloseHook } from "../driver.js";
 import { TABLES, buildCreateTableSql } from "../schema.js";
 import {
   setFingerprintPersistence,
   hydrateFingerprintBindings,
+  flushFingerprintBindingsSync,
 } from "../../../../open-sse/services/sessionManager.js";
 
 const _ensuredAdapters = new WeakSet();
@@ -142,12 +143,22 @@ export async function ensureStickyBindingsHydrated(options = {}) {
   if (!g.wired) {
     g.wired = true;
     setFingerprintPersistence(defaultStickyBindingsStore);
+    registerPreCloseHook(flushFingerprintBindingsSync);
   }
   if (!g.initPromise) {
-    g.initPromise = hydrateFingerprintBindings().catch((e) => {
-      console.warn(`[StickyBindings] hydration skipped: ${e?.message || e}`);
-      return { hydrated: 0, error: e };
-    });
+    g.initPromise = hydrateFingerprintBindings()
+      .then((res) => {
+        if (res?.error) {
+          console.warn(`[StickyBindings] hydration skipped: ${res.error?.message || res.error}`);
+          g.initPromise = null;
+        }
+        return res;
+      })
+      .catch((e) => {
+        console.warn(`[StickyBindings] hydration skipped: ${e?.message || e}`);
+        g.initPromise = null;
+        return { hydrated: 0, error: e };
+      });
   }
   return g.initPromise;
 }

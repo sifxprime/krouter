@@ -19,9 +19,28 @@
 
 import { createHash } from "node:crypto";
 
-const sessions = new Map(); // sessionId -> { createdAt, lastActive, requestCount, connectionId, lastToolFinishAt? }
-const activeSessionsByKey = new Map(); // apiKeyId -> Set<sessionId>
-const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
+const _sm = (globalThis.__krouterSessionManager ??= {
+  sessions: new Map(), // sessionId -> { createdAt, lastActive, requestCount, connectionId, lastToolFinishAt? }
+  activeSessionsByKey: new Map(), // apiKeyId -> Set<sessionId>
+  fingerprintBindings: new Map(), // fingerprint -> { connectionId, lastUsed, useCount }
+  persistenceStore: null,
+  flushDebounceMs: 250,
+  hydrated: false,
+  hydratePromise: null,
+  flushTimer: null,
+  flushInFlight: null,
+  shutdownHookRegistered: false,
+  pendingUpserts: new Map(), // fingerprint -> { connectionId, lastUsed, useCount }
+  pendingDeletes: new Set(), // fingerprint
+  pendingPruneCutoffMs: null,
+  pendingMaxEntries: null,
+  preHydrationDeletes: new Set(), // fingerprint deleted before/during hydration
+  cleanupTimer: null,
+});
+
+const sessions = _sm.sessions;
+const activeSessionsByKey = _sm.activeSessionsByKey;
+const fingerprintBindings = _sm.fingerprintBindings;
 
 const MAX_SESSIONS = 200;
 export const MAX_FINGERPRINT_BINDINGS = 2000;
@@ -34,25 +53,16 @@ export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 min
 //     flushBatch({ upserts, deletes, pruneCutoffMs, maxEntries }) -> Promise<void>,
 //     flushBatchSync?({ upserts, deletes, pruneCutoffMs, maxEntries }) -> boolean,
 //   }
-let _persistenceStore = null;
-let _flushDebounceMs = 250;
-let _hydrated = false;
-let _hydratePromise = null;
-let _flushTimer = null;
-let _flushInFlight = null;
-let _shutdownHookRegistered = false;
-
-const _pendingUpserts = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
-const _pendingDeletes = new Set(); // fingerprint
-let _pendingPruneCutoffMs = null;
-let _pendingMaxEntries = null;
+const _pendingUpserts = _sm.pendingUpserts;
+const _pendingDeletes = _sm.pendingDeletes;
+const _preHydrationDeletes = _sm.preHydrationDeletes;
 
 function hasPendingPersistence() {
   return (
     _pendingUpserts.size > 0 ||
     _pendingDeletes.size > 0 ||
-    _pendingPruneCutoffMs !== null ||
-    _pendingMaxEntries !== null
+    _sm.pendingPruneCutoffMs !== null ||
+    _sm.pendingMaxEntries !== null
   );
 }
 
@@ -68,29 +78,69 @@ function takePendingBatch() {
     });
   }
   const deletes = [..._pendingDeletes];
-  const pruneCutoffMs = _pendingPruneCutoffMs;
-  const maxEntries = _pendingMaxEntries;
+  const pruneCutoffMs = _sm.pendingPruneCutoffMs;
+  const maxEntries = _sm.pendingMaxEntries;
 
   _pendingUpserts.clear();
   _pendingDeletes.clear();
-  _pendingPruneCutoffMs = null;
-  _pendingMaxEntries = null;
+  _sm.pendingPruneCutoffMs = null;
+  _sm.pendingMaxEntries = null;
 
   return { upserts, deletes, pruneCutoffMs, maxEntries };
 }
 
+function requeuePendingBatch(batch) {
+  if (!batch) return;
+  for (const row of batch.upserts || []) {
+    if (_pendingUpserts.has(row.fingerprint) || _pendingDeletes.has(row.fingerprint)) continue;
+    _pendingUpserts.set(row.fingerprint, {
+      connectionId: row.connectionId,
+      lastUsed: row.lastUsed,
+      useCount: row.useCount,
+    });
+  }
+  for (const fp of batch.deletes || []) {
+    if (_pendingUpserts.has(fp) || _pendingDeletes.has(fp)) continue;
+    _pendingDeletes.add(fp);
+  }
+  if (Number.isFinite(batch.pruneCutoffMs)) {
+    _sm.pendingPruneCutoffMs = _sm.pendingPruneCutoffMs === null
+      ? batch.pruneCutoffMs
+      : Math.max(_sm.pendingPruneCutoffMs, batch.pruneCutoffMs);
+  }
+  if (Number.isFinite(batch.maxEntries) && batch.maxEntries >= 0 && _sm.pendingMaxEntries === null) {
+    _sm.pendingMaxEntries = batch.maxEntries;
+  }
+
+  // Bound pending queues so a permanently broken DB cannot leak memory
+  if (_pendingUpserts.size > MAX_FINGERPRINT_BINDINGS) {
+    const excess = _pendingUpserts.size - MAX_FINGERPRINT_BINDINGS;
+    const byAge = [..._pendingUpserts.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    for (let i = 0; i < excess; i++) {
+      _pendingUpserts.delete(byAge[i][0]);
+    }
+  }
+  if (_pendingDeletes.size > MAX_FINGERPRINT_BINDINGS) {
+    for (const fp of _pendingDeletes) {
+      _pendingDeletes.delete(fp);
+      if (_pendingDeletes.size <= MAX_FINGERPRINT_BINDINGS) break;
+    }
+  }
+}
+
 function scheduleFlush() {
-  if (!_persistenceStore) return;
-  if (_flushTimer) return;
-  _flushTimer = setTimeout(() => {
-    _flushTimer = null;
+  if (!_sm.persistenceStore) return;
+  if (_sm.flushTimer) return;
+  _sm.flushTimer = setTimeout(() => {
+    _sm.flushTimer = null;
     flushFingerprintBindings().catch(() => { /* fail-open */ });
-  }, _flushDebounceMs);
-  _flushTimer.unref?.();
+  }, _sm.flushDebounceMs);
+  _sm.flushTimer.unref?.();
 }
 
 function queueUpsert(fingerprint, entry) {
-  if (!_persistenceStore) return;
+  _preHydrationDeletes.delete(fingerprint);
+  if (!_sm.persistenceStore) return;
   _pendingDeletes.delete(fingerprint);
   _pendingUpserts.set(fingerprint, {
     connectionId: entry.connectionId,
@@ -101,40 +151,43 @@ function queueUpsert(fingerprint, entry) {
 }
 
 function queueDelete(fingerprint) {
-  if (!_persistenceStore) return;
+  if (!_sm.hydrated) {
+    _preHydrationDeletes.add(fingerprint);
+  }
+  if (!_sm.persistenceStore) return;
   _pendingUpserts.delete(fingerprint);
   _pendingDeletes.add(fingerprint);
   scheduleFlush();
 }
 
 function queuePrune(cutoffMs, maxEntries) {
-  if (!_persistenceStore) return;
+  if (!_sm.persistenceStore) return;
   if (Number.isFinite(cutoffMs)) {
-    _pendingPruneCutoffMs = _pendingPruneCutoffMs === null
+    _sm.pendingPruneCutoffMs = _sm.pendingPruneCutoffMs === null
       ? cutoffMs
-      : Math.max(_pendingPruneCutoffMs, cutoffMs);
+      : Math.max(_sm.pendingPruneCutoffMs, cutoffMs);
   }
   if (Number.isFinite(maxEntries) && maxEntries >= 0) {
-    _pendingMaxEntries = maxEntries;
+    _sm.pendingMaxEntries = maxEntries;
   }
   scheduleFlush();
 }
 
 export function setFingerprintPersistence(store, options = {}) {
-  if (_flushTimer) {
-    clearTimeout(_flushTimer);
-    _flushTimer = null;
+  if (_sm.flushTimer) {
+    clearTimeout(_sm.flushTimer);
+    _sm.flushTimer = null;
   }
-  _persistenceStore = store || null;
-  _hydrated = false;
-  _hydratePromise = null;
+  _sm.persistenceStore = store || null;
+  _sm.hydrated = false;
+  _sm.hydratePromise = null;
   if (Number.isFinite(options.flushDebounceMs) && options.flushDebounceMs >= 0) {
-    _flushDebounceMs = options.flushDebounceMs;
+    _sm.flushDebounceMs = options.flushDebounceMs;
   } else if (!store) {
-    _flushDebounceMs = 250;
+    _sm.flushDebounceMs = 250;
   }
-  if (_persistenceStore && !_shutdownHookRegistered && typeof process !== "undefined" && typeof process.on === "function") {
-    _shutdownHookRegistered = true;
+  if (_sm.persistenceStore && !_sm.shutdownHookRegistered && typeof process !== "undefined" && typeof process.on === "function") {
+    _sm.shutdownHookRegistered = true;
     process.on("beforeExit", () => {
       flushFingerprintBindingsSync();
     });
@@ -142,15 +195,18 @@ export function setFingerprintPersistence(store, options = {}) {
 }
 
 export async function flushFingerprintBindings() {
-  if (_flushTimer) {
-    clearTimeout(_flushTimer);
-    _flushTimer = null;
+  if (_sm.flushTimer) {
+    clearTimeout(_sm.flushTimer);
+    _sm.flushTimer = null;
   }
-  if (!_persistenceStore || typeof _persistenceStore.flushBatch !== "function") {
+  if (_sm.hydratePromise) {
+    try { await _sm.hydratePromise; } catch { /* fail-open */ }
+  }
+  if (!_sm.persistenceStore || typeof _sm.persistenceStore.flushBatch !== "function") {
     return { flushed: false, upserts: 0, deletes: 0 };
   }
-  if (_flushInFlight) {
-    await _flushInFlight;
+  if (_sm.flushInFlight) {
+    await _sm.flushInFlight;
     if (!hasPendingPersistence()) {
       return { flushed: false, upserts: 0, deletes: 0 };
     }
@@ -161,58 +217,60 @@ export async function flushFingerprintBindings() {
   let flushedAny = false;
 
   const runLoop = async () => {
-    while (_persistenceStore && typeof _persistenceStore.flushBatch === "function") {
+    while (_sm.persistenceStore && typeof _sm.persistenceStore.flushBatch === "function") {
       const batch = takePendingBatch();
       if (!batch) break;
       try {
-        await _persistenceStore.flushBatch(batch);
+        await _sm.persistenceStore.flushBatch(batch);
         flushedAny = true;
         totalUpserts += batch.upserts.length;
         totalDeletes += batch.deletes.length;
       } catch {
-        // Fail-open: never break request handling when SQLite is unavailable
+        // Fail-open: re-queue failed mutations without overwriting newer writes
+        requeuePendingBatch(batch);
         break;
       }
     }
   };
 
-  _flushInFlight = runLoop();
+  _sm.flushInFlight = runLoop();
   try {
-    await _flushInFlight;
+    await _sm.flushInFlight;
   } finally {
-    _flushInFlight = null;
+    _sm.flushInFlight = null;
   }
   return { flushed: flushedAny, upserts: totalUpserts, deletes: totalDeletes };
 }
 
 export function flushFingerprintBindingsSync() {
-  if (_flushTimer) {
-    clearTimeout(_flushTimer);
-    _flushTimer = null;
+  if (_sm.flushTimer) {
+    clearTimeout(_sm.flushTimer);
+    _sm.flushTimer = null;
   }
-  if (!_persistenceStore || typeof _persistenceStore.flushBatchSync !== "function") {
+  if (!_sm.persistenceStore || typeof _sm.persistenceStore.flushBatchSync !== "function") {
     return false;
   }
   const batch = takePendingBatch();
   if (!batch) return false;
   try {
-    return Boolean(_persistenceStore.flushBatchSync(batch));
+    return Boolean(_sm.persistenceStore.flushBatchSync(batch));
   } catch {
-    // Fail-open on shutdown
+    // Fail-open on shutdown: re-queue failed mutations so a subsequent flush can retry
+    requeuePendingBatch(batch);
     return false;
   }
 }
 
 export async function hydrateFingerprintBindings(now = Date.now(), options = {}) {
-  const store = _persistenceStore;
+  const store = _sm.persistenceStore;
   if (!store || typeof store.loadActive !== "function") {
     return { hydrated: 0, skipped: true };
   }
-  if (_hydrated && !options.force) {
+  if (_sm.hydrated && !options.force) {
     return { hydrated: 0, alreadyHydrated: true };
   }
-  if (_hydratePromise && !options.force) {
-    return _hydratePromise;
+  if (_sm.hydratePromise && !options.force) {
+    return _sm.hydratePromise;
   }
 
   const doHydrate = async () => {
@@ -231,14 +289,16 @@ export async function hydrateFingerprintBindings(now = Date.now(), options = {})
         if (typeof row.connectionId !== "string" || !row.connectionId) continue;
         const lastUsed = Number(row.lastUsed);
         if (!Number.isFinite(lastUsed) || now - lastUsed > SESSION_TTL_MS) continue;
-        if (_pendingDeletes.has(row.fingerprint)) continue;
+        if (_preHydrationDeletes.has(row.fingerprint) || _pendingDeletes.has(row.fingerprint)) {
+          queueDelete(row.fingerprint);
+          continue;
+        }
 
         const useCount = Number.isFinite(Number(row.useCount)) && Number(row.useCount) >= 1
           ? Math.floor(Number(row.useCount))
           : 1;
-        const existing = fingerprintBindings.get(row.fingerprint);
         // Live in-memory mutations during async hydration take precedence over stale DB rows
-        if (existing && existing.lastUsed >= lastUsed) continue;
+        if (fingerprintBindings.has(row.fingerprint)) continue;
 
         fingerprintBindings.set(row.fingerprint, {
           connectionId: row.connectionId,
@@ -254,37 +314,42 @@ export async function hydrateFingerprintBindings(now = Date.now(), options = {})
       const excess = fingerprintBindings.size - MAX_FINGERPRINT_BINDINGS;
       const byAge = [...fingerprintBindings.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
       for (let i = 0; i < excess; i++) {
-        fingerprintBindings.delete(byAge[i][0]);
+        const evictedFp = byAge[i][0];
+        fingerprintBindings.delete(evictedFp);
+        queueDelete(evictedFp);
       }
+      queuePrune(cutoffMs, MAX_FINGERPRINT_BINDINGS);
     }
 
-    _hydrated = true;
+    _sm.hydrated = true;
+    _preHydrationDeletes.clear();
     return { hydrated };
   };
 
   const promise = doHydrate();
-  _hydratePromise = promise;
+  _sm.hydratePromise = promise;
   try {
     return await promise;
   } finally {
-    if (_hydratePromise === promise) _hydratePromise = null;
+    if (_sm.hydratePromise === promise) _sm.hydratePromise = null;
   }
 }
 
 // Clear in-memory sticky bindings and pending write buffers without wiping
 // persisted SQLite rows. Useful for simulating a process restart in tests.
 export function resetFingerprintBindings() {
-  if (_flushTimer) {
-    clearTimeout(_flushTimer);
-    _flushTimer = null;
+  if (_sm.flushTimer) {
+    clearTimeout(_sm.flushTimer);
+    _sm.flushTimer = null;
   }
   fingerprintBindings.clear();
   _pendingUpserts.clear();
   _pendingDeletes.clear();
-  _pendingPruneCutoffMs = null;
-  _pendingMaxEntries = null;
-  _hydrated = false;
-  _hydratePromise = null;
+  _preHydrationDeletes.clear();
+  _sm.pendingPruneCutoffMs = null;
+  _sm.pendingMaxEntries = null;
+  _sm.hydrated = false;
+  _sm.hydratePromise = null;
 }
 
 // Sweep expired conversation fingerprint bindings and enforce an LRU cap so
@@ -314,27 +379,29 @@ export function sweepFingerprintBindings(now = Date.now(), maxEntries = MAX_FING
 
 // Background cleanup of expired sessions + LRU cap. Safe under unref so
 // the process can exit normally if everything else is idle.
-const _cleanupTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of sessions) {
-    if (now - entry.lastActive > SESSION_TTL_MS) {
-      sessions.delete(key);
-      for (const set of activeSessionsByKey.values()) set.delete(key);
+if (!_sm.cleanupTimer) {
+  _sm.cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of sessions) {
+      if (now - entry.lastActive > SESSION_TTL_MS) {
+        sessions.delete(key);
+        for (const set of activeSessionsByKey.values()) set.delete(key);
+      }
     }
-  }
-  while (sessions.size > MAX_SESSIONS) {
-    let oldest = null;
-    let oldestTime = Infinity;
-    for (const [k, v] of sessions) {
-      if (v.lastActive < oldestTime) { oldestTime = v.lastActive; oldest = k; }
+    while (sessions.size > MAX_SESSIONS) {
+      let oldest = null;
+      let oldestTime = Infinity;
+      for (const [k, v] of sessions) {
+        if (v.lastActive < oldestTime) { oldestTime = v.lastActive; oldest = k; }
+      }
+      if (!oldest) break;
+      sessions.delete(oldest);
+      for (const set of activeSessionsByKey.values()) set.delete(oldest);
     }
-    if (!oldest) break;
-    sessions.delete(oldest);
-    for (const set of activeSessionsByKey.values()) set.delete(oldest);
-  }
-  sweepFingerprintBindings(now);
-}, 60_000);
-_cleanupTimer.unref?.();
+    sweepFingerprintBindings(now);
+  }, 60_000);
+  _sm.cleanupTimer.unref?.();
+}
 
 // Build a deterministic descriptor for a non-text content part (Gemini/Antigravity
 // inlineData/fileData/functionCall/functionResponse, Claude image/document/tool,
