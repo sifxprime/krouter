@@ -36,6 +36,7 @@ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
+import { ensureStickyBindingsHydrated } from "@/lib/db/repos/stickyBindingsRepo.js";
 import {
   generateConversationFingerprint,
   getStickyConnection,
@@ -330,6 +331,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     ? getEffectiveStickyRoundRobinLimit(settings, provider)
     : 0;
   const conversationFingerprint = generateConversationFingerprint(body, { provider });
+  if (conversationFingerprint) {
+    await ensureStickyBindingsHydrated();
+  }
   let stickyConnectionId = conversationFingerprint
     ? getStickyConnection(conversationFingerprint, { maxUses: roundRobinStickyLimit })
     : null;

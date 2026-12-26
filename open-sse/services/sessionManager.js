@@ -12,8 +12,10 @@
 //      sessions" view and by the API-key throttler to limit concurrent
 //      sessions per key. Capped at MAX_SESSIONS (LRU eviction).
 //
-// All state is in-memory and rebuilt within a few minutes of restart — no
-// persistence overhead.
+// Session pool state is in-memory and rebuilt within a few minutes of restart.
+// Conversation sticky bindings (`fingerprintBindings`) stay in-memory on the hot
+// path and can optionally persist to SQLite via `setFingerprintPersistence()` so
+// active conversations keep their upstream prompt cache warm across restarts.
 
 import { createHash } from "node:crypto";
 
@@ -23,7 +25,267 @@ const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUse
 
 const MAX_SESSIONS = 200;
 export const MAX_FINGERPRINT_BINDINGS = 2000;
-const SESSION_TTL_MS = 15 * 60 * 1000; // 15 min
+export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 min
+
+// Optional persistence adapter for fingerprintBindings (fail-open, non-blocking).
+// Adapter shape:
+//   {
+//     loadActive(cutoffMs, maxEntries) -> Promise<Array<{ fingerprint, connectionId, lastUsed, useCount }>>,
+//     flushBatch({ upserts, deletes, pruneCutoffMs, maxEntries }) -> Promise<void>,
+//     flushBatchSync?({ upserts, deletes, pruneCutoffMs, maxEntries }) -> boolean,
+//   }
+let _persistenceStore = null;
+let _flushDebounceMs = 250;
+let _hydrated = false;
+let _hydratePromise = null;
+let _flushTimer = null;
+let _flushInFlight = null;
+let _shutdownHookRegistered = false;
+
+const _pendingUpserts = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
+const _pendingDeletes = new Set(); // fingerprint
+let _pendingPruneCutoffMs = null;
+let _pendingMaxEntries = null;
+
+function hasPendingPersistence() {
+  return (
+    _pendingUpserts.size > 0 ||
+    _pendingDeletes.size > 0 ||
+    _pendingPruneCutoffMs !== null ||
+    _pendingMaxEntries !== null
+  );
+}
+
+function takePendingBatch() {
+  if (!hasPendingPersistence()) return null;
+  const upserts = [];
+  for (const [fingerprint, entry] of _pendingUpserts) {
+    upserts.push({
+      fingerprint,
+      connectionId: entry.connectionId,
+      lastUsed: entry.lastUsed,
+      useCount: entry.useCount,
+    });
+  }
+  const deletes = [..._pendingDeletes];
+  const pruneCutoffMs = _pendingPruneCutoffMs;
+  const maxEntries = _pendingMaxEntries;
+
+  _pendingUpserts.clear();
+  _pendingDeletes.clear();
+  _pendingPruneCutoffMs = null;
+  _pendingMaxEntries = null;
+
+  return { upserts, deletes, pruneCutoffMs, maxEntries };
+}
+
+function scheduleFlush() {
+  if (!_persistenceStore) return;
+  if (_flushTimer) return;
+  _flushTimer = setTimeout(() => {
+    _flushTimer = null;
+    flushFingerprintBindings().catch(() => { /* fail-open */ });
+  }, _flushDebounceMs);
+  _flushTimer.unref?.();
+}
+
+function queueUpsert(fingerprint, entry) {
+  if (!_persistenceStore) return;
+  _pendingDeletes.delete(fingerprint);
+  _pendingUpserts.set(fingerprint, {
+    connectionId: entry.connectionId,
+    lastUsed: entry.lastUsed,
+    useCount: entry.useCount,
+  });
+  scheduleFlush();
+}
+
+function queueDelete(fingerprint) {
+  if (!_persistenceStore) return;
+  _pendingUpserts.delete(fingerprint);
+  _pendingDeletes.add(fingerprint);
+  scheduleFlush();
+}
+
+function queuePrune(cutoffMs, maxEntries) {
+  if (!_persistenceStore) return;
+  if (Number.isFinite(cutoffMs)) {
+    _pendingPruneCutoffMs = _pendingPruneCutoffMs === null
+      ? cutoffMs
+      : Math.max(_pendingPruneCutoffMs, cutoffMs);
+  }
+  if (Number.isFinite(maxEntries) && maxEntries >= 0) {
+    _pendingMaxEntries = maxEntries;
+  }
+  scheduleFlush();
+}
+
+export function setFingerprintPersistence(store, options = {}) {
+  if (_flushTimer) {
+    clearTimeout(_flushTimer);
+    _flushTimer = null;
+  }
+  _persistenceStore = store || null;
+  _hydrated = false;
+  _hydratePromise = null;
+  if (Number.isFinite(options.flushDebounceMs) && options.flushDebounceMs >= 0) {
+    _flushDebounceMs = options.flushDebounceMs;
+  } else if (!store) {
+    _flushDebounceMs = 250;
+  }
+  if (_persistenceStore && !_shutdownHookRegistered && typeof process !== "undefined" && typeof process.on === "function") {
+    _shutdownHookRegistered = true;
+    process.on("beforeExit", () => {
+      flushFingerprintBindingsSync();
+    });
+  }
+}
+
+export async function flushFingerprintBindings() {
+  if (_flushTimer) {
+    clearTimeout(_flushTimer);
+    _flushTimer = null;
+  }
+  if (!_persistenceStore || typeof _persistenceStore.flushBatch !== "function") {
+    return { flushed: false, upserts: 0, deletes: 0 };
+  }
+  if (_flushInFlight) {
+    await _flushInFlight;
+    if (!hasPendingPersistence()) {
+      return { flushed: false, upserts: 0, deletes: 0 };
+    }
+  }
+
+  let totalUpserts = 0;
+  let totalDeletes = 0;
+  let flushedAny = false;
+
+  const runLoop = async () => {
+    while (_persistenceStore && typeof _persistenceStore.flushBatch === "function") {
+      const batch = takePendingBatch();
+      if (!batch) break;
+      try {
+        await _persistenceStore.flushBatch(batch);
+        flushedAny = true;
+        totalUpserts += batch.upserts.length;
+        totalDeletes += batch.deletes.length;
+      } catch {
+        // Fail-open: never break request handling when SQLite is unavailable
+        break;
+      }
+    }
+  };
+
+  _flushInFlight = runLoop();
+  try {
+    await _flushInFlight;
+  } finally {
+    _flushInFlight = null;
+  }
+  return { flushed: flushedAny, upserts: totalUpserts, deletes: totalDeletes };
+}
+
+export function flushFingerprintBindingsSync() {
+  if (_flushTimer) {
+    clearTimeout(_flushTimer);
+    _flushTimer = null;
+  }
+  if (!_persistenceStore || typeof _persistenceStore.flushBatchSync !== "function") {
+    return false;
+  }
+  const batch = takePendingBatch();
+  if (!batch) return false;
+  try {
+    return Boolean(_persistenceStore.flushBatchSync(batch));
+  } catch {
+    // Fail-open on shutdown
+    return false;
+  }
+}
+
+export async function hydrateFingerprintBindings(now = Date.now(), options = {}) {
+  const store = _persistenceStore;
+  if (!store || typeof store.loadActive !== "function") {
+    return { hydrated: 0, skipped: true };
+  }
+  if (_hydrated && !options.force) {
+    return { hydrated: 0, alreadyHydrated: true };
+  }
+  if (_hydratePromise && !options.force) {
+    return _hydratePromise;
+  }
+
+  const doHydrate = async () => {
+    const cutoffMs = now - SESSION_TTL_MS;
+    let rows;
+    try {
+      rows = await store.loadActive(cutoffMs, MAX_FINGERPRINT_BINDINGS);
+    } catch (err) {
+      return { hydrated: 0, error: err };
+    }
+
+    let hydrated = 0;
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (!row || typeof row.fingerprint !== "string" || !row.fingerprint) continue;
+        if (typeof row.connectionId !== "string" || !row.connectionId) continue;
+        const lastUsed = Number(row.lastUsed);
+        if (!Number.isFinite(lastUsed) || now - lastUsed > SESSION_TTL_MS) continue;
+        if (_pendingDeletes.has(row.fingerprint)) continue;
+
+        const useCount = Number.isFinite(Number(row.useCount)) && Number(row.useCount) >= 1
+          ? Math.floor(Number(row.useCount))
+          : 1;
+        const existing = fingerprintBindings.get(row.fingerprint);
+        // Live in-memory mutations during async hydration take precedence over stale DB rows
+        if (existing && existing.lastUsed >= lastUsed) continue;
+
+        fingerprintBindings.set(row.fingerprint, {
+          connectionId: row.connectionId,
+          lastUsed,
+          useCount,
+        });
+        hydrated++;
+      }
+    }
+
+    // Respect MAX_FINGERPRINT_BINDINGS if in-memory + hydrated exceeded cap
+    if (fingerprintBindings.size > MAX_FINGERPRINT_BINDINGS) {
+      const excess = fingerprintBindings.size - MAX_FINGERPRINT_BINDINGS;
+      const byAge = [...fingerprintBindings.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+      for (let i = 0; i < excess; i++) {
+        fingerprintBindings.delete(byAge[i][0]);
+      }
+    }
+
+    _hydrated = true;
+    return { hydrated };
+  };
+
+  const promise = doHydrate();
+  _hydratePromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (_hydratePromise === promise) _hydratePromise = null;
+  }
+}
+
+// Clear in-memory sticky bindings and pending write buffers without wiping
+// persisted SQLite rows. Useful for simulating a process restart in tests.
+export function resetFingerprintBindings() {
+  if (_flushTimer) {
+    clearTimeout(_flushTimer);
+    _flushTimer = null;
+  }
+  fingerprintBindings.clear();
+  _pendingUpserts.clear();
+  _pendingDeletes.clear();
+  _pendingPruneCutoffMs = null;
+  _pendingMaxEntries = null;
+  _hydrated = false;
+  _hydratePromise = null;
+}
 
 // Sweep expired conversation fingerprint bindings and enforce an LRU cap so
 // unique one-shot requests cannot accumulate unboundedly in RAM.
@@ -32,6 +294,7 @@ export function sweepFingerprintBindings(now = Date.now(), maxEntries = MAX_FING
   for (const [fp, entry] of fingerprintBindings) {
     if (now - entry.lastUsed > SESSION_TTL_MS) {
       fingerprintBindings.delete(fp);
+      queueDelete(fp);
       evicted++;
     }
   }
@@ -41,9 +304,11 @@ export function sweepFingerprintBindings(now = Date.now(), maxEntries = MAX_FING
     const byAge = [...fingerprintBindings.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
     for (let i = 0; i < excess; i++) {
       fingerprintBindings.delete(byAge[i][0]);
+      queueDelete(byAge[i][0]);
       evicted++;
     }
   }
+  queuePrune(now - SESSION_TTL_MS, cap);
   return evicted;
 }
 
@@ -303,9 +568,12 @@ export function bindConversationConnection(fingerprint, connectionId) {
   ) {
     existing.lastUsed = now;
     existing.useCount = (existing.useCount || 1) + 1;
+    queueUpsert(fingerprint, existing);
     return;
   }
-  fingerprintBindings.set(fingerprint, { connectionId, lastUsed: now, useCount: 1 });
+  const entry = { connectionId, lastUsed: now, useCount: 1 };
+  fingerprintBindings.set(fingerprint, entry);
+  queueUpsert(fingerprint, entry);
 }
 
 // Lookup the previously-bound account for this conversation, or null if
@@ -319,15 +587,18 @@ export function getStickyConnection(fingerprint, options = {}) {
   const now = Date.now();
   if (now - entry.lastUsed > SESSION_TTL_MS) {
     fingerprintBindings.delete(fingerprint);
+    queueDelete(fingerprint);
     return null;
   }
   const maxUses = Number(options?.maxUses);
   if (Number.isFinite(maxUses) && maxUses > 0 && (entry.useCount || 1) >= maxUses) {
     fingerprintBindings.delete(fingerprint);
+    queueDelete(fingerprint);
     return null;
   }
   // Touch the binding so an active conversation keeps its account
   entry.lastUsed = now;
+  queueUpsert(fingerprint, entry);
   return entry.connectionId;
 }
 
@@ -337,6 +608,7 @@ export function getStickyBindingInfo(fingerprint) {
   if (!entry) return null;
   if (Date.now() - entry.lastUsed > SESSION_TTL_MS) {
     fingerprintBindings.delete(fingerprint);
+    queueDelete(fingerprint);
     return null;
   }
   return { ...entry };
@@ -345,6 +617,7 @@ export function getStickyBindingInfo(fingerprint) {
 export function clearStickyConnection(fingerprint) {
   if (!fingerprint) return;
   fingerprintBindings.delete(fingerprint);
+  queueDelete(fingerprint);
 }
 
 export function getStickyBindingCount() {

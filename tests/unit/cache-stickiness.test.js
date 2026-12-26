@@ -7,8 +7,10 @@
 //   2. bindConversationConnection + getStickyConnection — round-trip and TTL
 //   3. prepareClaudeRequest(..., preserveCacheControl=true) — cache_control
 //      markers survive byte-for-byte when the flag is set
-import { describe, expect, it, beforeEach, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   generateSessionId,
   generateConversationFingerprint,
@@ -19,7 +21,15 @@ import {
   getStickyBindingCount,
   sweepFingerprintBindings,
   MAX_FINGERPRINT_BINDINGS,
+  SESSION_TTL_MS,
+  setFingerprintPersistence,
+  hydrateFingerprintBindings,
+  flushFingerprintBindings,
+  flushFingerprintBindingsSync,
+  resetFingerprintBindings,
 } from "../../open-sse/services/sessionManager.js";
+import { createStickyBindingsStore } from "../../src/lib/db/repos/stickyBindingsRepo.js";
+import { createNodeSqliteAdapter } from "../../src/lib/db/adapters/nodeSqliteAdapter.js";
 import {
   PROVIDER_DEFAULT_STICKY_LIMIT,
   getEffectiveStickyRoundRobinLimit,
@@ -406,5 +416,201 @@ describe("prepareClaudeRequest preserveCacheControl flag", () => {
         }
       }
     }
+  });
+});
+
+async function openTempSqliteAdapter(dbPath) {
+  try {
+    return await createNodeSqliteAdapter(dbPath);
+  } catch {
+    const { createSqlJsAdapter } = await import("../../src/lib/db/adapters/sqljsAdapter.js");
+    return await createSqlJsAdapter(dbPath);
+  }
+}
+
+describe("sticky bindings SQLite persistence across restarts", () => {
+  let tmpDir = null;
+  let dbAdapter = null;
+
+  beforeEach(async () => {
+    resetFingerprintBindings();
+    setFingerprintPersistence(null);
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), "krouter-sticky-test-"));
+    dbAdapter = await openTempSqliteAdapter(path.join(tmpDir, "sticky.sqlite"));
+  });
+
+  afterEach(() => {
+    setFingerprintPersistence(null);
+    resetFingerprintBindings();
+    try { dbAdapter?.close(); } catch { /* ignore */ }
+    dbAdapter = null;
+    if (tmpDir) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      tmpDir = null;
+    }
+  });
+
+  it("survives a simulated restart (clear in-memory map + re-hydrate from temp SQLite DB)", async () => {
+    const store = createStickyBindingsStore(dbAdapter);
+    setFingerprintPersistence(store, { flushDebounceMs: 5 });
+
+    bindConversationConnection("fp-restart-1", "acct-alpha");
+    bindConversationConnection("fp-restart-2", "acct-beta");
+    await flushFingerprintBindings();
+
+    // Simulate process restart: wipe in-memory map & hydration state (SQLite stays intact)
+    resetFingerprintBindings();
+    expect(getStickyBindingCount()).toBe(0);
+    expect(getStickyConnection("fp-restart-1")).toBeNull();
+
+    // Re-hydrate from SQLite
+    const res = await hydrateFingerprintBindings();
+    expect(res.hydrated).toBe(2);
+    expect(getStickyConnection("fp-restart-1")).toBe("acct-alpha");
+    expect(getStickyConnection("fp-restart-2")).toBe("acct-beta");
+  });
+
+  it("does NOT hydrate expired entries (> SESSION_TTL_MS) and prunes them from SQLite", async () => {
+    const baseNow = 1_750_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      const store = createStickyBindingsStore(dbAdapter);
+      setFingerprintPersistence(store, { flushDebounceMs: 5 });
+
+      nowSpy.mockReturnValue(baseNow);
+      bindConversationConnection("fp-stale", "acct-old");
+
+      nowSpy.mockReturnValue(baseNow + SESSION_TTL_MS - 60_000);
+      bindConversationConnection("fp-fresh", "acct-new");
+      await flushFingerprintBindings();
+
+      // Simulate restart after fp-stale has expired (> SESSION_TTL_MS) while fp-fresh is still valid
+      const restartNow = baseNow + SESSION_TTL_MS + 10_000;
+      nowSpy.mockReturnValue(restartNow);
+      resetFingerprintBindings();
+
+      const res = await hydrateFingerprintBindings(restartNow);
+      expect(res.hydrated).toBe(1);
+      expect(getStickyConnection("fp-stale")).toBeNull();
+      expect(getStickyConnection("fp-fresh")).toBe("acct-new");
+
+      // Expired row must be pruned from SQLite itself
+      const remaining = dbAdapter.all(`SELECT fingerprint FROM stickyBindings`);
+      expect(remaining.map((r) => r.fingerprint)).toEqual(["fp-fresh"]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("clearStickyConnection removes the persisted entry so failover does not resurrect a dead account after restart", async () => {
+    const store = createStickyBindingsStore(dbAdapter);
+    setFingerprintPersistence(store, { flushDebounceMs: 5 });
+
+    bindConversationConnection("fp-failover", "acct-dead");
+    bindConversationConnection("fp-healthy", "acct-good");
+    await flushFingerprintBindings();
+
+    // Failover clears the dead account binding
+    clearStickyConnection("fp-failover");
+    await flushFingerprintBindings();
+
+    // Simulate restart
+    resetFingerprintBindings();
+    await hydrateFingerprintBindings();
+
+    expect(getStickyConnection("fp-failover")).toBeNull();
+    expect(getStickyConnection("fp-healthy")).toBe("acct-good");
+  });
+
+  it("preserves useCount across restarts so stickyRoundRobinLimit (maxUses) remains accurate", async () => {
+    const store = createStickyBindingsStore(dbAdapter);
+    setFingerprintPersistence(store, { flushDebounceMs: 5 });
+
+    bindConversationConnection("fp-uses", "acct-A"); // useCount = 1
+    bindConversationConnection("fp-uses", "acct-A"); // useCount = 2
+    await flushFingerprintBindings();
+
+    // Simulate restart
+    resetFingerprintBindings();
+    await hydrateFingerprintBindings();
+
+    expect(getStickyBindingInfo("fp-uses")).toMatchObject({
+      connectionId: "acct-A",
+      useCount: 2,
+    });
+    // With maxUses=3, useCount=2 is still below limit -> stays pinned
+    expect(getStickyConnection("fp-uses", { maxUses: 3 })).toBe("acct-A");
+    // Next bind increments to useCount=3
+    bindConversationConnection("fp-uses", "acct-A");
+    expect(getStickyBindingInfo("fp-uses")?.useCount).toBe(3);
+    // Now at limit (3 >= 3) -> rotates (returns null and deletes persisted binding)
+    expect(getStickyConnection("fp-uses", { maxUses: 3 })).toBeNull();
+    await flushFingerprintBindings();
+
+    resetFingerprintBindings();
+    await hydrateFingerprintBindings();
+    expect(getStickyConnection("fp-uses")).toBeNull();
+  });
+
+  it("persists sweepFingerprintBindings LRU evictions and flushFingerprintBindingsSync writes on shutdown", async () => {
+    const baseNow = 1_760_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      const store = createStickyBindingsStore(dbAdapter);
+      // Long debounce so writes stay buffered until sync flush
+      setFingerprintPersistence(store, { flushDebounceMs: 60_000 });
+
+      for (let i = 0; i < 4; i++) {
+        nowSpy.mockReturnValue(baseNow + i * 1000);
+        bindConversationConnection(`fp-lru-${i}`, `acct-${i}`);
+      }
+      // Synchronous shutdown flush persists buffered writes immediately
+      expect(flushFingerprintBindingsSync()).toBe(true);
+      expect(dbAdapter.all(`SELECT fingerprint FROM stickyBindings`).length).toBe(4);
+
+      // Sweep down to LRU cap of 2 -> evicts fp-lru-0 and fp-lru-1
+      nowSpy.mockReturnValue(baseNow + 5000);
+      sweepFingerprintBindings(baseNow + 5000, 2);
+      await flushFingerprintBindings();
+
+      resetFingerprintBindings();
+      await hydrateFingerprintBindings(baseNow + 5000);
+      expect(getStickyConnection("fp-lru-0")).toBeNull();
+      expect(getStickyConnection("fp-lru-1")).toBeNull();
+      expect(getStickyConnection("fp-lru-2")).toBe("acct-2");
+      expect(getStickyConnection("fp-lru-3")).toBe("acct-3");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("fails open gracefully when no DB adapter is configured or DB throws", async () => {
+    // 1. No adapter configured: all operations succeed in-memory without error
+    setFingerprintPersistence(null);
+    expect(await hydrateFingerprintBindings()).toMatchObject({ hydrated: 0, skipped: true });
+    bindConversationConnection("fp-mem-only", "acct-mem");
+    expect(getStickyConnection("fp-mem-only")).toBe("acct-mem");
+    expect(await flushFingerprintBindings()).toMatchObject({ flushed: false });
+    expect(flushFingerprintBindingsSync()).toBe(false);
+
+    // 2. Broken adapter that throws on every method: still fail-open
+    const brokenStore = {
+      loadActive: vi.fn(async () => { throw new Error("SQLITE_BUSY"); }),
+      flushBatch: vi.fn(async () => { throw new Error("SQLITE_READONLY"); }),
+      flushBatchSync: vi.fn(() => { throw new Error("SQLITE_CORRUPT"); }),
+    };
+    resetFingerprintBindings();
+    setFingerprintPersistence(brokenStore, { flushDebounceMs: 5 });
+
+    const hydrateRes = await hydrateFingerprintBindings();
+    expect(hydrateRes.hydrated).toBe(0);
+    expect(hydrateRes.error).toBeInstanceOf(Error);
+
+    bindConversationConnection("fp-broken-db", "acct-live");
+    expect(getStickyConnection("fp-broken-db")).toBe("acct-live");
+    await expect(flushFingerprintBindings()).resolves.toMatchObject({ flushed: false });
+    bindConversationConnection("fp-broken-db-2", "acct-live-2");
+    expect(flushFingerprintBindingsSync()).toBe(false);
+    expect(getStickyConnection("fp-broken-db-2")).toBe("acct-live-2");
   });
 });

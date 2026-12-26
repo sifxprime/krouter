@@ -19,7 +19,9 @@ import { startQuotaAutoPing } from "@/shared/services/quotaAutoPing";
 import { consumeMitmRecoveryMarker } from "@/shared/services/mitmRecovery";
 import { startTokenWarmer } from "@/shared/services/tokenWarmer";
 import { syncToJson as syncMitmAliasCache } from "@/lib/mitmAliasCache";
+import { ensureStickyBindingsHydrated } from "@/lib/db/repos/stickyBindingsRepo.js";
 import { startBackgroundQuotaRefresh } from "open-sse/services/quotaPreflight";
+import { flushFingerprintBindingsSync } from "open-sse/services/sessionManager.js";
 
 // Inject correct paths and DB hooks into manager.js (CJS) from ESM context
 (function bootstrapMitm() {
@@ -58,6 +60,7 @@ const g = global.__appSingleton ??= {
 export async function initializeApp() {
   try {
     await cleanupProviderConnections();
+    await ensureStickyBindingsHydrated();
     const settings = await getSettings();
 
     // Auto-resume tunnel (once per process)
@@ -76,13 +79,17 @@ export async function initializeApp() {
 
     if (!g.signalHandlersRegistered) {
       const cleanup = () => {
+        try { flushFingerprintBindingsSync(); } catch { /* best effort */ }
         try { removeAllDNSEntriesSync(); } catch { /* best effort */ }
         killCloudflared();
         process.exit();
       };
       process.on("SIGINT", cleanup);
       process.on("SIGTERM", cleanup);
-      process.on("exit", () => { try { removeAllDNSEntriesSync(); } catch { /* ignore */ } });
+      process.on("exit", () => {
+        try { flushFingerprintBindingsSync(); } catch { /* ignore */ }
+        try { removeAllDNSEntriesSync(); } catch { /* ignore */ }
+      });
       g.signalHandlersRegistered = true;
     }
 

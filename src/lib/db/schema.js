@@ -148,6 +148,17 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
     ],
   },
+  stickyBindings: {
+    columns: {
+      fingerprint: "TEXT PRIMARY KEY",
+      connectionId: "TEXT NOT NULL",
+      lastUsed: "INTEGER NOT NULL",
+      useCount: "INTEGER NOT NULL DEFAULT 1",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_sb_last_used ON stickyBindings(lastUsed)",
+    ],
+  },
 };
 
 export function buildCreateTableSql(name, def) {
