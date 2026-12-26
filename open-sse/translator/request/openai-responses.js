@@ -53,6 +53,32 @@ const toolName = (name) => (typeof name === "string" ? name.trim().slice(0, MAX_
 const outputCap = (body) => [body.max_output_tokens, body.max_completion_tokens, body.max_tokens]
   .find((v) => Number.isFinite(v) && v > 0);
 
+const MAX_PROMPT_CACHE_KEY_LEN = 256;
+const ALLOWED_PROMPT_CACHE_RETENTION = new Set(["in_memory", "24h"]);
+
+function resolvePromptCacheKey(body) {
+  for (const candidate of [
+    body?.prompt_cache_key,
+    body?.session_id,
+    body?.conversation_id,
+    body?.metadata?.session_id,
+    body?.metadata?.conversation_id,
+  ]) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (trimmed && trimmed.length <= MAX_PROMPT_CACHE_KEY_LEN) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+function resolvePromptCacheRetention(body) {
+  if (typeof body?.prompt_cache_retention !== "string") return null;
+  const trimmed = body.prompt_cache_retention.trim();
+  return ALLOWED_PROMPT_CACHE_RETENTION.has(trimmed) ? trimmed : null;
+}
+
 /**
  * Convert OpenAI Responses API request to OpenAI Chat Completions format
  */
@@ -231,6 +257,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   delete result.instructions;
   delete result.include;
   delete result.prompt_cache_key;
+  delete result.prompt_cache_retention;
   delete result.store;
   delete result.reasoning;
   // 0.5.113 (upstream e567ba80) — client_metadata is a Responses-API field the
@@ -262,6 +289,18 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
     if (out.max_output_tokens === undefined) {
       const cap = outputCap(body);
       if (cap !== undefined) out.max_output_tokens = cap;
+    }
+    const cacheKey = resolvePromptCacheKey(body);
+    if (cacheKey !== null) {
+      out.prompt_cache_key = cacheKey;
+    } else {
+      delete out.prompt_cache_key;
+    }
+    const cacheRetention = resolvePromptCacheRetention(body);
+    if (cacheRetention !== null) {
+      out.prompt_cache_retention = cacheRetention;
+    } else {
+      delete out.prompt_cache_retention;
     }
     return out;
   }
@@ -393,9 +432,12 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
   // 0.5.121 (upstream c97963c4) — forward service_tier (priority/default/flex)
   // instead of silently dropping it on the OpenAI→Responses conversion.
   if (body.service_tier !== undefined) result.service_tier = body.service_tier;
-  // upstream 70ba0024 — keep the caller's cache key so upstream prompt caching
-  // actually keys on the same value across turns.
-  if (body.prompt_cache_key !== undefined) result.prompt_cache_key = body.prompt_cache_key;
+  // upstream 70ba0024 — keep the caller's cache key (or explicit session/conversation id)
+  // so upstream prompt caching actually keys on the same value across turns.
+  const cacheKey = resolvePromptCacheKey(body);
+  if (cacheKey !== null) result.prompt_cache_key = cacheKey;
+  const cacheRetention = resolvePromptCacheRetention(body);
+  if (cacheRetention !== null) result.prompt_cache_retention = cacheRetention;
 
   return result;
 }
