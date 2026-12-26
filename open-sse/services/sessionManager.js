@@ -52,28 +52,54 @@ export function generateSessionId(body, options = {}) {
   if (!body || typeof body !== "object") return null;
   const parts = [];
 
+  // Antigravity / Cloud Code wraps the Gemini GenerateContent payload under
+  // body.request; raw Gemini puts systemInstruction/tools/contents at top level.
+  const req = (body.request && typeof body.request === "object") ? body.request : body;
+
   // Model
   if (typeof body.model === "string") parts.push(`m:${body.model}`);
 
-  // System prompt (Claude has body.system; OpenAI puts it in messages[0])
+  // System prompt (Claude has body.system; OpenAI puts it in messages[0];
+  // Gemini/Antigravity uses systemInstruction)
   if (typeof body.system === "string") {
     parts.push(`s:${body.system.slice(0, 200)}`);
   } else if (Array.isArray(body.system)) {
     parts.push(`s:${JSON.stringify(body.system).slice(0, 200)}`);
+  } else if (typeof req.systemInstruction === "string") {
+    parts.push(`s:${req.systemInstruction.slice(0, 200)}`);
+  } else if (req.systemInstruction && typeof req.systemInstruction === "object") {
+    const sysText = Array.isArray(req.systemInstruction.parts)
+      ? req.systemInstruction.parts.map(p => (typeof p?.text === "string" ? p.text : "")).join("")
+      : JSON.stringify(req.systemInstruction);
+    if (sysText) parts.push(`s:${sysText.slice(0, 200)}`);
   }
 
-  // Tools (just names, sorted, so order doesn't matter)
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
-    const names = body.tools
-      .map(t => t?.name || t?.function?.name || "")
-      .filter(Boolean)
-      .sort();
-    parts.push(`t:${names.join(",")}`);
+  // Tools (just names, sorted, so order doesn't matter; supports OpenAI/Claude
+  // and Gemini/Antigravity functionDeclarations)
+  const rawTools = Array.isArray(body.tools) ? body.tools
+    : Array.isArray(req.tools) ? req.tools
+    : [];
+  if (rawTools.length > 0) {
+    const names = [];
+    for (const t of rawTools) {
+      const direct = t?.name || t?.function?.name;
+      if (direct) names.push(direct);
+      if (Array.isArray(t?.functionDeclarations)) {
+        for (const decl of t.functionDeclarations) {
+          if (decl?.name) names.push(decl.name);
+        }
+      }
+    }
+    if (names.length > 0) {
+      names.sort();
+      parts.push(`t:${names.join(",")}`);
+    }
   }
 
   // First user message (defines the conversation start)
   const messages = Array.isArray(body.messages) ? body.messages
     : Array.isArray(body.input) ? body.input
+    : Array.isArray(req.contents) ? req.contents
     : [];
   const firstUser = messages.find(m => m?.role === "user");
   if (firstUser) {
@@ -81,8 +107,17 @@ export function generateSessionId(body, options = {}) {
       ? firstUser.content
       : Array.isArray(firstUser.content)
         ? firstUser.content.map(p => p?.text || "").join("")
-        : "";
-    parts.push(`u:${content.slice(0, 500)}`);
+        : Array.isArray(firstUser.parts)
+          ? firstUser.parts.map(p => (!p?.thought && typeof p?.text === "string" ? p.text : "")).join("")
+          : "";
+    // Hash the full first user message when longer than 500 chars so
+    // conversations sharing a long boilerplate instruction prefix (e.g. IDE/ACP
+    // instructions >9KB) still get distinct fingerprints instead of colliding.
+    if (content.length <= 500) {
+      parts.push(`u:${content}`);
+    } else {
+      parts.push(`u:sha256:${createHash("sha256").update(content).digest("hex")}`);
+    }
   }
 
   // Provider + connection scope

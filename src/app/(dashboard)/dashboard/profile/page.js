@@ -1034,10 +1034,10 @@ export default function ProfilePage() {
               </div>
             )}
 
-            {/* 0.5.164 — describe what auth.js / chat.js actually do: no stickiness under round robin (0.5.93), Antigravity default (0.5.119) */}
+            {/* Describe what auth.js / chat.js actually do: round-robin rotates new conversations while pinning active conversations for prompt-cache stickiness, Antigravity default (0.5.119) */}
             <p className="text-xs text-text-muted italic pt-2 border-t border-border/50">
               {settings.fallbackStrategy === "round-robin"
-                ? `Each account serves ${settings.stickyRoundRobinLimit || 3} call${(settings.stickyRoundRobinLimit || 3) === 1 ? "" : "s"} in a row, then the least recently used account takes over. Conversations are not pinned to one account.`
+                ? `Each account serves ${settings.stickyRoundRobinLimit || 3} new call${(settings.stickyRoundRobinLimit || 3) === 1 ? "" : "s"} in a row, then the least recently used account takes over. Active conversations stay pinned to their account until failover to keep prompt cache warm.`
                 : (settings.fallbackStrategy === "p2c"
                   ? "Picking the better Zenith score of 2 random accounts (good for load-balancing equal-tier accounts)."
                   : settings.fallbackStrategy === "random"

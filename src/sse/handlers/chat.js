@@ -14,7 +14,6 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { parkedAccountStatus } from "open-sse/services/accountFallback.js";
 import { getRetiredModelError } from "open-sse/config/retiredModels.js";
-import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
@@ -320,14 +319,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   // previously bound an account to this conversation, prefer it so Anthropic
   // (and any other per-key-cached upstream) keeps serving from its warm
   // prompt cache instead of paying full tokens on each rotation.
-  // 0.5.93 — Respect the user's explicit round-robin choice. Conversation
-  // stickiness exists to keep upstream prompt cache warm, but if the user
-  // toggled Round Robin on a provider, they clearly want traffic distributed
-  // across accounts (e.g. Antigravity subscription accounts on different
-  // Gmails), so skip the conversation binding for that provider.
-  const userWantsRoundRobin = getEffectiveFallbackStrategy(settings, provider) === "round-robin";
+  // Keep active conversations pinned to the account that answered their first
+  // turn so upstream prompt caches stay warm even under round-robin. New
+  // conversations still rotate across accounts via getProviderCredentials, and
+  // mid-conversation failures/429s drop stickiness via excludeConnectionIds.
   const conversationFingerprint = generateConversationFingerprint(body, { provider });
-  let stickyConnectionId = (!userWantsRoundRobin && conversationFingerprint)
+  let stickyConnectionId = conversationFingerprint
     ? getStickyConnection(conversationFingerprint)
     : null;
 
@@ -444,8 +441,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // on this same conversation route back to the same account. Keeps
       // upstream prompt cache warm. Only bind on success — failures shouldn't
       // sticky the user to a misbehaving account.
-      // 0.5.93 — Only bind when the user hasn't explicitly opted into round-robin.
-      if (!userWantsRoundRobin && conversationFingerprint && credentials.connectionId) {
+      if (conversationFingerprint && credentials.connectionId) {
         bindConversationConnection(conversationFingerprint, credentials.connectionId);
       }
 

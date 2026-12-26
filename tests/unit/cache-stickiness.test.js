@@ -75,6 +75,34 @@ describe("generateConversationFingerprint — account-agnostic", () => {
     expect(fpA).not.toBe(fpB);
   });
 
+  it("distinguishes Antigravity/Gemini conversations even with identical >9KB instruction prefix", () => {
+    const sharedPrefix = "T3 Code instructions ".repeat(500); // >10KB shared prefix
+    const mkAgy = (task, extraTurns = []) => ({
+      project: "test-proj",
+      model: "gemini-4-neon-high",
+      userAgent: "antigravity",
+      request: {
+        systemInstruction: { parts: [{ text: "System prompt" }] },
+        tools: [{ functionDeclarations: [{ name: "read_file" }, { name: "run_command" }] }],
+        contents: [
+          { role: "user", parts: [{ text: sharedPrefix + task }] },
+          ...extraTurns,
+        ],
+      },
+    });
+    const convA1 = mkAgy("Investigate cache bug in session A");
+    const convA2 = mkAgy("Investigate cache bug in session A", [
+      { role: "model", parts: [{ text: "Checking logs..." }] },
+      { role: "user", parts: [{ text: "Turn 2 follow-up" }] },
+    ]);
+    const convB = mkAgy("Fix login screen in session B");
+    const fpA1 = generateConversationFingerprint(convA1, { provider: "antigravity" });
+    const fpA2 = generateConversationFingerprint(convA2, { provider: "antigravity" });
+    const fpB = generateConversationFingerprint(convB, { provider: "antigravity" });
+    expect(fpA1).toBe(fpA2);
+    expect(fpA1).not.toBe(fpB);
+  });
+
   it("returns null for empty / null body", () => {
     expect(generateConversationFingerprint(null)).toBeNull();
     expect(generateConversationFingerprint({})).toBeNull();

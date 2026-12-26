@@ -97,10 +97,11 @@ describe("the default routing strategy is labelled as what it runs", () => {
 });
 
 describe("the help text matches how each strategy treats a conversation", () => {
-  it("round robin says conversations are not pinned (0.5.93)", () => {
+  it("round robin keeps active conversations pinned while rotating new ones", () => {
     const chat = read("src/sse/handlers/chat.js");
-    expect(chat).toContain("!userWantsRoundRobin && conversationFingerprint");
-    expect(routingSection()).toContain("Conversations are not pinned to one account.");
+    expect(chat).toContain("getStickyConnection(conversationFingerprint)");
+    expect(chat).not.toContain("!userWantsRoundRobin && conversationFingerprint");
+    expect(routingSection()).toContain("Active conversations stay pinned to their account until failover to keep prompt cache warm.");
   });
 
   it("the other strategies say a conversation keeps its account", () => {
