@@ -330,7 +330,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       if (headroomLine) log?.info?.("HEADROOM", headroomLine);
     }
 
-    // PXPIPE (0.5.111): render bulky Claude-format context as dense PNGs.
+    // PXPIPE: render bulky context as dense PNGs (Claude, Gemini/Antigravity, OpenAI).
     // Fail-open like every token saver — a null transform (not installed),
     // timeout, or error returns { body: null } and leaves the request as-is.
     // Runs LAST so it captures whatever RTK/persona injection produced.

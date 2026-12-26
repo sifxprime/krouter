@@ -1,5 +1,6 @@
+import fs from "fs";
 import { pathToFileURL } from "url";
-import { getInstallInfo, libraryEntry, applicabilityEntry } from "./install.js";
+import { getInstallInfo, libraryEntry, applicabilityEntry, googleEntry, openaiEntry } from "./install.js";
 
 // Tracks the last allowlist we pushed so we only re-import applicability.js
 // when the configured set actually changes (a plain string compare).
@@ -7,7 +8,7 @@ let appliedModelBasesKey = null;
 
 // Module cache: pxpipe is loaded once per process ("started") and dropped on
 // "stop". In library mode start/stop govern the in-process module, not a daemon.
-let cached = null; // { module, version, loadedAt }
+let cached = null; // { module, applicability, google, openai, version, loadedAt }
 let loadPromise = null;
 
 export function getLoadedInfo() {
@@ -19,6 +20,15 @@ export async function loadPxpipe() {
   if (loadPromise) return loadPromise;
   loadPromise = doLoad().finally(() => { loadPromise = null; });
   return loadPromise;
+}
+
+async function importOptional(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return await import(/* webpackIgnore: true */ pathToFileURL(filePath).href);
+  } catch {
+    return null;
+  }
 }
 
 async function doLoad() {
@@ -34,14 +44,47 @@ async function doLoad() {
   if (typeof mod.transformAnthropicMessages !== "function") {
     throw new Error("installed pxpipe package does not export transformAnthropicMessages");
   }
-  cached = { module: mod, version: info.version, loadedAt: Date.now() };
+  // Load applicability/google/openai without cache-bust so they share the
+  // single applicability module instance whose runtime allowlist they read.
+  const [applicability, google, openai] = await Promise.all([
+    importOptional(applicabilityEntry()),
+    importOptional(googleEntry()),
+    importOptional(openaiEntry()),
+  ]);
+  cached = { module: mod, applicability, google, openai, version: info.version, loadedAt: Date.now() };
   return cached;
 }
 
 export function unloadPxpipe() {
   const wasLoaded = !!cached;
   cached = null;
+  appliedModelBasesKey = null;
   return wasLoaded;
+}
+
+function classifyPxpipeReason(info) {
+  if (info?.compressed) return "applied";
+  const r = info?.reason ?? "";
+  if (r.startsWith("unsupported_model")) return "unsupported_model";
+  if (r.startsWith("parse_error")) return "parse_error";
+  if (r.startsWith("compress=false") || r.startsWith("compression_disabled")) return "compress_disabled";
+  if (r.startsWith("below_min_chars")) return "below_min_chars";
+  if (r.startsWith("below_min_tokens")) return "below_min_tokens";
+  if (r.startsWith("not_profitable")) return "not_profitable";
+  if (r.includes("image") && (r.includes("limit") || r.includes("cap"))) return "image_limit";
+  return r || "passthrough";
+}
+
+function normalizeTransformResult(original, result) {
+  const info = result?.info || {};
+  return {
+    body: result?.body instanceof Uint8Array ? result.body : original,
+    applied: !!info.compressed,
+    reason: classifyPxpipeReason(info),
+    detail: info.reason,
+    info,
+    cache: { ownsCacheControl: false, markerCount: 0 },
+  };
 }
 
 // Transform function for the request pipeline; null when unavailable (fail-open).
@@ -49,8 +92,34 @@ export function unloadPxpipe() {
 export async function getTransform({ autoLoad = true } = {}) {
   try {
     if (!cached && !autoLoad) return null;
-    const { module: mod } = await loadPxpipe();
-    return mod.transformAnthropicMessages;
+    const { module: mod, applicability, google, openai } = await loadPxpipe();
+    return async ({ body, model, format, options } = {}) => {
+      if (!format || format === "claude") {
+        return mod.transformAnthropicMessages({ body, model, options });
+      }
+      if (format === "gemini" || format === "gemini-cli" || format === "antigravity") {
+        if (typeof google?.transformGoogleGenerateContent !== "function") {
+          return { body, applied: false, reason: "unsupported_format", detail: format, info: { compressed: false } };
+        }
+        if (typeof applicability?.isPxpipeSupportedModel === "function" && !applicability.isPxpipeSupportedModel(model)) {
+          return { body, applied: false, reason: "unsupported_model", detail: model ?? undefined, info: { compressed: false } };
+        }
+        const res = await google.transformGoogleGenerateContent(body, model, options);
+        return normalizeTransformResult(body, res);
+      }
+      if (format === "openai" || format === "openai-responses" || format === "openai-response") {
+        const fn = format === "openai" ? openai?.transformOpenAIChatCompletions : openai?.transformOpenAIResponses;
+        if (typeof fn !== "function") {
+          return { body, applied: false, reason: "unsupported_format", detail: format, info: { compressed: false } };
+        }
+        if (typeof applicability?.isPxpipeSupportedGptModel === "function" && !applicability.isPxpipeSupportedGptModel(model)) {
+          return { body, applied: false, reason: "unsupported_model", detail: model ?? undefined, info: { compressed: false } };
+        }
+        const res = await fn(body, { ...options, model: model ?? undefined });
+        return normalizeTransformResult(body, res);
+      }
+      return { body, applied: false, reason: "unsupported_format", detail: format, info: { compressed: false } };
+    };
   } catch {
     return null;
   }
