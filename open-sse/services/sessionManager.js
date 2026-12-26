@@ -253,7 +253,11 @@ export function flushFingerprintBindingsSync() {
   const batch = takePendingBatch();
   if (!batch) return false;
   try {
-    return Boolean(_sm.persistenceStore.flushBatchSync(batch));
+    const ok = Boolean(_sm.persistenceStore.flushBatchSync(batch));
+    if (!ok) {
+      requeuePendingBatch(batch);
+    }
+    return ok;
   } catch {
     // Fail-open on shutdown: re-queue failed mutations so a subsequent flush can retry
     requeuePendingBatch(batch);

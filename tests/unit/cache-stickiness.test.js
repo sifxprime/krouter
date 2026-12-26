@@ -789,6 +789,50 @@ describe("sticky bindings SQLite persistence across restarts", () => {
     expect(persisted.get("fp-requeue-sync")).toBe("acct-sync");
   });
 
+  it("re-queues pending batch when flushBatchSync returns false without throwing and writes on next flush", async () => {
+    let syncAttempts = 0;
+    const persisted = new Map();
+
+    const store = {
+      loadActive: vi.fn(async () => []),
+      flushBatch: vi.fn(async (batch) => {
+        for (const row of batch.upserts) persisted.set(row.fingerprint, row.connectionId);
+        for (const fp of batch.deletes) persisted.delete(fp);
+      }),
+      flushBatchSync: vi.fn((batch) => {
+        syncAttempts++;
+        if (syncAttempts === 1) return false;
+        for (const row of batch.upserts) persisted.set(row.fingerprint, row.connectionId);
+        for (const fp of batch.deletes) persisted.delete(fp);
+        return true;
+      }),
+    };
+
+    setFingerprintPersistence(store, { flushDebounceMs: 60_000 });
+
+    bindConversationConnection("fp-sync-false-a", "acct-a");
+    bindConversationConnection("fp-sync-false-b", "acct-b");
+
+    // First sync flush returns false (e.g. adapter not yet ready) -> must re-queue batch
+    expect(flushFingerprintBindingsSync()).toBe(false);
+    expect(persisted.size).toBe(0);
+
+    // Next flush writes the re-queued batch
+    expect(flushFingerprintBindingsSync()).toBe(true);
+    expect(persisted.get("fp-sync-false-a")).toBe("acct-a");
+    expect(persisted.get("fp-sync-false-b")).toBe("acct-b");
+
+    // Also verify async flush picks up a batch re-queued by a false sync flush
+    syncAttempts = 0;
+    bindConversationConnection("fp-sync-false-c", "acct-c");
+    expect(flushFingerprintBindingsSync()).toBe(false);
+    expect(persisted.has("fp-sync-false-c")).toBe(false);
+
+    const asyncRes = await flushFingerprintBindings();
+    expect(asyncRes.flushed).toBe(true);
+    expect(persisted.get("fp-sync-false-c")).toBe("acct-c");
+  });
+
   it("persists deletions when hydration overflow triggers LRU eviction", async () => {
     const baseNow = 1_770_000_000_000;
     const nowSpy = vi.spyOn(Date, "now");
