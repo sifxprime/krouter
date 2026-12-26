@@ -4,7 +4,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { isAccountAboveThreshold, warmQuotaCache, invalidateQuotaCache, recordQuotaCacheHit } from "open-sse/services/quotaPreflight.js";
 import { selectAccount, getRoundRobinState } from "open-sse/services/accountSelector.js";
-import { getEffectiveFallbackStrategy } from "open-sse/config/providerStrategy.js";
+import { getEffectiveFallbackStrategy, getEffectiveStickyRoundRobinLimit } from "open-sse/config/providerStrategy.js";
 import { scoreOf } from "@/shared/services/connectionHealth";
 import { MAX_QUOTA_RESET_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS, ANTHROPIC_COMPATIBLE_PREFIX } from "@/shared/constants/providers.js";
@@ -309,12 +309,24 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connection = availableConnections.find((c) => c.id === preferredConnectionId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
+        if (strategy === "round-robin") {
+          // Keep recency and consecutiveUseCount accurate while pinned so
+          // new conversations rotate to less-recently-used accounts and
+          // rotation triggers cleanly once stickyRoundRobinLimit is reached.
+          await updateProviderConnection(connection.id, {
+            lastUsedAt: new Date().toISOString(),
+            consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1
+          });
+        }
       }
     }
     if (connection) {
       // skip strategy
     } else if (strategy === "round-robin") {
-      const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
+      const rawStickyLimit = getEffectiveStickyRoundRobinLimit(settings, providerId);
+      // 0 = pin active conversations for their full lifetime while rotating
+      // new/unpinned conversations 1-per-account across the pool.
+      const stickyLimit = rawStickyLimit > 0 ? rawStickyLimit : 1;
 
       // Sort by lastUsed (most recent first) to find current candidate
       const byRecency = [...availableConnections].sort((a, b) => {

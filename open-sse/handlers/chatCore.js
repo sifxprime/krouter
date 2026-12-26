@@ -273,6 +273,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     translatedBody.tools = defaultClaudeToolType(translatedBody.tools);
   }
 
+  // 0.5.29 — session tracker. Derive the deterministic session id BEFORE
+  // token savers (RTK, Caveman, Ponytail, Headroom, PXPIPE) mutate the body so
+  // the session id stays invariant across turns even when a conversation
+  // crosses pxpipeMinChars or triggers high-water history collapse.
+  const userSessionId = deriveUserSessionId(translatedBody, { provider, connectionId });
+
   // Threaded into the streaming/non-streaming request-detail logs so the UI can
   // show per-request PXPIPE savings. Null when PXPIPE didn't run or didn't apply.
   let pxpipeSummary = null;
@@ -483,12 +489,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     slotReleased = true;
     try { releaseSlot(); } catch { /* ignore */ }
   };
-  // 0.5.29 — session tracker. Generates a deterministic id from
-  // (model, system, tools, first user msg, provider, connection) and
-  // touches the in-memory session pool. Same conversation continuing on
-  // the same account → same session id → enables sticky routing,
-  // prompt-cache continuity, and per-key concurrency tracking.
-  const userSessionId = deriveUserSessionId(translatedBody, { provider, connectionId });
+  // 0.5.29 — touch the in-memory session pool using the pre-token-saver
+  // session id derived above (after semaphore acquisition so queued/rejected
+  // attempts do not inflate session request counts).
   if (userSessionId) {
     touchSession(userSessionId, connectionId, apiKey);
     log?.debug?.("SESSION", `sid=${userSessionId.slice(0, 12)} conn=${connectionId?.slice(0, 8) || "noauth"}`);

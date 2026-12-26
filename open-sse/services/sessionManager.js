@@ -46,6 +46,78 @@ const _cleanupTimer = setInterval(() => {
 }, 60_000);
 _cleanupTimer.unref?.();
 
+// Build a deterministic descriptor for a non-text content part (Gemini/Antigravity
+// inlineData/fileData/functionCall/functionResponse, Claude image/document/tool,
+// OpenAI image_url/input_image). Used as a fallback when a user turn contains no
+// plain text so multimodal-only sessions never collapse to an empty string and
+// collide on the same conversation fingerprint.
+function describeNonTextPart(part) {
+  if (!part || typeof part !== "object" || part.thought) return "";
+  const inline = part.inlineData || part.inline_data;
+  if (inline && typeof inline === "object") {
+    const mime = inline.mimeType || inline.mime_type || "application/octet-stream";
+    const data = typeof inline.data === "string" ? inline.data : "";
+    const digest = createHash("sha256").update(data).digest("hex").slice(0, 16);
+    return `inlineData:${mime}:${data.length}:${digest}`;
+  }
+  const file = part.fileData || part.file_data;
+  if (file && typeof file === "object") {
+    const mime = file.mimeType || file.mime_type || "";
+    const uri = file.fileUri || file.file_uri || "";
+    return `fileData:${mime}:${uri}`;
+  }
+  const fnCall = part.functionCall || part.function_call;
+  if (fnCall && typeof fnCall === "object") {
+    const name = fnCall.name || "";
+    const argsDigest = createHash("sha256").update(JSON.stringify(fnCall.args ?? {})).digest("hex").slice(0, 16);
+    return `functionCall:${name}:${argsDigest}`;
+  }
+  const fnResp = part.functionResponse || part.function_response;
+  if (fnResp && typeof fnResp === "object") {
+    const name = fnResp.name || "";
+    const respDigest = createHash("sha256").update(JSON.stringify(fnResp.response ?? {})).digest("hex").slice(0, 16);
+    return `functionResponse:${name}:${respDigest}`;
+  }
+  if (part.type === "image" || part.type === "document") {
+    const src = part.source && typeof part.source === "object" ? part.source : {};
+    const mime = src.media_type || src.mime_type || "";
+    const raw = typeof src.data === "string"
+      ? src.data
+      : (typeof src.url === "string" ? src.url : JSON.stringify(src));
+    const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+    return `${part.type}:${mime}:${raw.length}:${digest}`;
+  }
+  if (part.type === "image_url" || part.type === "input_image") {
+    const url = typeof part.image_url === "string" ? part.image_url : (part.image_url?.url || "");
+    const digest = createHash("sha256").update(String(url)).digest("hex").slice(0, 16);
+    return `${part.type}:${url.length}:${digest}`;
+  }
+  if (part.type === "tool_use" || part.type === "tool_result") {
+    const digest = createHash("sha256").update(JSON.stringify(part)).digest("hex").slice(0, 16);
+    return `${part.type}:${part.name || part.tool_use_id || ""}:${digest}`;
+  }
+  if (typeof part.text === "string") return "";
+  const fallbackDigest = createHash("sha256").update(JSON.stringify(part)).digest("hex").slice(0, 16);
+  return `part:${fallbackDigest}`;
+}
+
+function extractFirstUserContent(firstUser) {
+  if (typeof firstUser.content === "string") return firstUser.content;
+  if (Array.isArray(firstUser.content)) {
+    const text = firstUser.content.map(p => (typeof p?.text === "string" ? p.text : "")).join("");
+    if (text.trim().length > 0) return text;
+    const nonText = firstUser.content.map(describeNonTextPart).filter(Boolean).join("|");
+    return nonText || text;
+  }
+  if (Array.isArray(firstUser.parts)) {
+    const text = firstUser.parts.map(p => (!p?.thought && typeof p?.text === "string" ? p.text : "")).join("");
+    if (text.trim().length > 0) return text;
+    const nonText = firstUser.parts.map(describeNonTextPart).filter(Boolean).join("|");
+    return nonText || text;
+  }
+  return "";
+}
+
 // Derive a deterministic session id from request body + (provider, connectionId).
 // Same input → same id (sticky session for the same conversation). Pure.
 export function generateSessionId(body, options = {}) {
@@ -103,13 +175,7 @@ export function generateSessionId(body, options = {}) {
     : [];
   const firstUser = messages.find(m => m?.role === "user");
   if (firstUser) {
-    const content = typeof firstUser.content === "string"
-      ? firstUser.content
-      : Array.isArray(firstUser.content)
-        ? firstUser.content.map(p => p?.text || "").join("")
-        : Array.isArray(firstUser.parts)
-          ? firstUser.parts.map(p => (!p?.thought && typeof p?.text === "string" ? p.text : "")).join("")
-          : "";
+    const content = extractFirstUserContent(firstUser);
     // Hash the full first user message when longer than 500 chars so
     // conversations sharing a long boilerplate instruction prefix (e.g. IDE/ACP
     // instructions >9KB) still get distinct fingerprints instead of colliding.
@@ -187,7 +253,7 @@ export function getSessionConnection(sessionId) {
 //
 // Bound entries expire on the same SESSION_TTL_MS clock as the session pool.
 
-const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUsed }
+const fingerprintBindings = new Map(); // fingerprint -> { connectionId, lastUsed, useCount }
 
 // Same shape inputs as generateSessionId, but never includes connectionId in
 // the hash so multi-account conversations get a single stable fingerprint.
@@ -199,14 +265,49 @@ export function generateConversationFingerprint(body, options = {}) {
 
 // Record which account handled this conversation. Called after a successful
 // upstream response so we only bind to accounts that actually worked.
+// Increments useCount while the conversation stays on the same connectionId
+// (resetting to 1 when expired or switched to a different account) so
+// round-robin stickyRoundRobinLimit can be enforced per conversation.
 export function bindConversationConnection(fingerprint, connectionId) {
   if (!fingerprint || !connectionId) return;
-  fingerprintBindings.set(fingerprint, { connectionId, lastUsed: Date.now() });
+  const now = Date.now();
+  const existing = fingerprintBindings.get(fingerprint);
+  if (
+    existing &&
+    existing.connectionId === connectionId &&
+    now - existing.lastUsed <= SESSION_TTL_MS
+  ) {
+    existing.lastUsed = now;
+    existing.useCount = (existing.useCount || 1) + 1;
+    return;
+  }
+  fingerprintBindings.set(fingerprint, { connectionId, lastUsed: now, useCount: 1 });
 }
 
 // Lookup the previously-bound account for this conversation, or null if
-// either the fingerprint has no binding or the binding has expired.
-export function getStickyConnection(fingerprint) {
+// either the fingerprint has no binding, the binding has expired, or the
+// optional maxUses sticky limit has been reached (triggering rotation).
+// Passing maxUses <= 0 or omitting options means unlimited until SESSION_TTL_MS.
+export function getStickyConnection(fingerprint, options = {}) {
+  if (!fingerprint) return null;
+  const entry = fingerprintBindings.get(fingerprint);
+  if (!entry) return null;
+  const now = Date.now();
+  if (now - entry.lastUsed > SESSION_TTL_MS) {
+    fingerprintBindings.delete(fingerprint);
+    return null;
+  }
+  const maxUses = Number(options?.maxUses);
+  if (Number.isFinite(maxUses) && maxUses > 0 && (entry.useCount || 1) >= maxUses) {
+    fingerprintBindings.delete(fingerprint);
+    return null;
+  }
+  // Touch the binding so an active conversation keeps its account
+  entry.lastUsed = now;
+  return entry.connectionId;
+}
+
+export function getStickyBindingInfo(fingerprint) {
   if (!fingerprint) return null;
   const entry = fingerprintBindings.get(fingerprint);
   if (!entry) return null;
@@ -214,9 +315,7 @@ export function getStickyConnection(fingerprint) {
     fingerprintBindings.delete(fingerprint);
     return null;
   }
-  // Touch the binding so an active conversation keeps its account
-  entry.lastUsed = Date.now();
-  return entry.connectionId;
+  return { ...entry };
 }
 
 export function clearStickyConnection(fingerprint) {

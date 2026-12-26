@@ -11,6 +11,7 @@ import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+import { getEffectiveFallbackStrategy, getEffectiveStickyRoundRobinLimit } from "open-sse/config/providerStrategy.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { parkedAccountStatus } from "open-sse/services/accountFallback.js";
 import { getRetiredModelError } from "open-sse/config/retiredModels.js";
@@ -39,6 +40,7 @@ import {
   generateConversationFingerprint,
   getStickyConnection,
   bindConversationConnection,
+  clearStickyConnection,
 } from "open-sse/services/sessionManager.js";
 
 // Combo can nest into another combo (e.g. user creates "coding" that points at
@@ -315,17 +317,21 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   // 0.5.32 — conversation stickiness across rotation. Compute a fingerprint
   // that is stable across the whole conversation (same model+system+tools+
-  // first-user msg+provider) but does NOT include connectionId. If we've
-  // previously bound an account to this conversation, prefer it so Anthropic
-  // (and any other per-key-cached upstream) keeps serving from its warm
-  // prompt cache instead of paying full tokens on each rotation.
-  // Keep active conversations pinned to the account that answered their first
-  // turn so upstream prompt caches stay warm even under round-robin. New
-  // conversations still rotate across accounts via getProviderCredentials, and
-  // mid-conversation failures/429s drop stickiness via excludeConnectionIds.
+  // first-user msg+provider) but does NOT include connectionId.
+  // Under round-robin, enforce stickyRoundRobinLimit honestly:
+  //   - 0      : pin active conversations for their full lifetime (until 15m
+  //              idle TTL or failover) so upstream prompt caches stay warm,
+  //              while new conversations rotate 1-per-account in auth.js.
+  //   - N >= 1 : keep an active conversation pinned for up to N calls, then
+  //              rotate to the next account (1 = rotate every call).
+  // Non-round-robin strategies always pin for the full conversation.
+  const effectiveStrategy = getEffectiveFallbackStrategy(settings, provider);
+  const roundRobinStickyLimit = effectiveStrategy === "round-robin"
+    ? getEffectiveStickyRoundRobinLimit(settings, provider)
+    : 0;
   const conversationFingerprint = generateConversationFingerprint(body, { provider });
   let stickyConnectionId = conversationFingerprint
-    ? getStickyConnection(conversationFingerprint)
+    ? getStickyConnection(conversationFingerprint, { maxUses: roundRobinStickyLimit })
     : null;
 
   while (true) {
@@ -438,11 +444,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     if (result.success) {
       // 0.5.32 — record the conversation→account binding so subsequent turns
-      // on this same conversation route back to the same account. Keeps
-      // upstream prompt cache warm. Only bind on success — failures shouldn't
-      // sticky the user to a misbehaving account.
+      // on this same conversation route back to the same account (up to
+      // stickyRoundRobinLimit under round-robin, or full conversation when 0 /
+      // non-round-robin). Only bind on success — failures shouldn't sticky the
+      // user to a misbehaving account.
       if (conversationFingerprint && credentials.connectionId) {
-        bindConversationConnection(conversationFingerprint, credentials.connectionId);
+        if (roundRobinStickyLimit === 1) {
+          clearStickyConnection(conversationFingerprint);
+        } else {
+          bindConversationConnection(conversationFingerprint, credentials.connectionId);
+        }
       }
 
       // Save to response cache (best-effort, async — non-blocking).
@@ -522,6 +533,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     if (shouldFallback) {
       log.warn("AUTH", `Account ${credentials.connectionName} unavailable (${result.status}), trying fallback`);
+      if (conversationFingerprint && credentials.connectionId === stickyConnectionId) {
+        clearStickyConnection(conversationFingerprint);
+      }
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;
       lastStatus = result.status;

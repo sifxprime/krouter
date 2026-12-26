@@ -8,13 +8,19 @@
 //   3. prepareClaudeRequest(..., preserveCacheControl=true) — cache_control
 //      markers survive byte-for-byte when the flag is set
 import { describe, expect, it, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   generateSessionId,
   generateConversationFingerprint,
   bindConversationConnection,
   getStickyConnection,
+  getStickyBindingInfo,
   clearStickyConnection,
 } from "../../open-sse/services/sessionManager.js";
+import {
+  PROVIDER_DEFAULT_STICKY_LIMIT,
+  getEffectiveStickyRoundRobinLimit,
+} from "../../open-sse/config/providerStrategy.js";
 import { prepareClaudeRequest } from "../../open-sse/translator/helpers/claudeHelper.js";
 
 const sampleBody = () => ({
@@ -106,6 +112,149 @@ describe("generateConversationFingerprint — account-agnostic", () => {
   it("returns null for empty / null body", () => {
     expect(generateConversationFingerprint(null)).toBeNull();
     expect(generateConversationFingerprint({})).toBeNull();
+  });
+
+  it("avoids cross-session collisions when Gemini/Antigravity contents[0] has only non-text parts", () => {
+    const mkMedia = (parts, extraTurns = []) => ({
+      model: "gemini-4-neon-high",
+      request: {
+        systemInstruction: { parts: [{ text: "System" }] },
+        contents: [{ role: "user", parts }, ...extraTurns],
+      },
+    });
+
+    // Two different images (same PNG header prefix, differing later bytes)
+    const pngHeader = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
+    const imgA1 = mkMedia([{ inlineData: { mimeType: "image/png", data: pngHeader + "AAAA1111" } }]);
+    const imgA2 = mkMedia(
+      [{ inlineData: { mimeType: "image/png", data: pngHeader + "AAAA1111" } }],
+      [{ role: "model", parts: [{ text: "Looks like image A" }] }],
+    );
+    const imgB = mkMedia([{ inlineData: { mimeType: "image/png", data: pngHeader + "BBBB2222" } }]);
+    expect(generateConversationFingerprint(imgA1, { provider: "antigravity" }))
+      .toBe(generateConversationFingerprint(imgA2, { provider: "antigravity" }));
+    expect(generateConversationFingerprint(imgA1, { provider: "antigravity" }))
+      .not.toBe(generateConversationFingerprint(imgB, { provider: "antigravity" }));
+
+    // Two different fileData URIs
+    const fileA = mkMedia([{ fileData: { mimeType: "application/pdf", fileUri: "gs://bucket/doc-a.pdf" } }]);
+    const fileB = mkMedia([{ fileData: { mimeType: "application/pdf", fileUri: "gs://bucket/doc-b.pdf" } }]);
+    expect(generateConversationFingerprint(fileA, { provider: "antigravity" }))
+      .not.toBe(generateConversationFingerprint(fileB, { provider: "antigravity" }));
+
+    // Two different functionCall / functionResponse parts
+    const fnA = mkMedia([{ functionCall: { name: "read_file", args: { path: "/a" } } }]);
+    const fnB = mkMedia([{ functionCall: { name: "read_file", args: { path: "/b" } } }]);
+    expect(generateConversationFingerprint(fnA, { provider: "antigravity" }))
+      .not.toBe(generateConversationFingerprint(fnB, { provider: "antigravity" }));
+
+    // Whitespace-only text + image falls back to image descriptor (no collision)
+    const wsImgA = mkMedia([{ text: "   " }, { inlineData: { mimeType: "image/jpeg", data: "IMG_A" } }]);
+    const wsImgB = mkMedia([{ text: "   " }, { inlineData: { mimeType: "image/jpeg", data: "IMG_B" } }]);
+    expect(generateConversationFingerprint(wsImgA, { provider: "antigravity" }))
+      .not.toBe(generateConversationFingerprint(wsImgB, { provider: "antigravity" }));
+
+    // Claude / OpenAI multimodal-only messages[0] also avoid collision
+    const claudeImgA = {
+      model: "claude-sonnet-4-7",
+      messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAA" } }] }],
+    };
+    const claudeImgB = {
+      model: "claude-sonnet-4-7",
+      messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "BBB" } }] }],
+    };
+    expect(generateConversationFingerprint(claudeImgA, { provider: "claude" }))
+      .not.toBe(generateConversationFingerprint(claudeImgB, { provider: "claude" }));
+  });
+});
+
+describe("stickyRoundRobinLimit resolution and per-conversation enforcement", () => {
+  const FP = "test-sticky-limit-fp";
+  beforeEach(() => {
+    clearStickyConnection(FP);
+  });
+
+  it("resolves effective stickyRoundRobinLimit with provider override > provider default > global > 3", () => {
+    expect(PROVIDER_DEFAULT_STICKY_LIMIT.antigravity).toBe(0);
+    expect(getEffectiveStickyRoundRobinLimit({}, "antigravity")).toBe(0);
+    expect(getEffectiveStickyRoundRobinLimit({ stickyRoundRobinLimit: 5 }, "antigravity")).toBe(0);
+    expect(getEffectiveStickyRoundRobinLimit({ providerStrategies: { antigravity: { stickyRoundRobinLimit: 1 } } }, "antigravity")).toBe(1);
+    expect(getEffectiveStickyRoundRobinLimit({ providerStrategies: { antigravity: { stickyRoundRobinLimit: 0 } } }, "antigravity")).toBe(0);
+    expect(getEffectiveStickyRoundRobinLimit({ stickyRoundRobinLimit: 0 }, "claude")).toBe(0);
+    expect(getEffectiveStickyRoundRobinLimit({ stickyRoundRobinLimit: 4 }, "claude")).toBe(4);
+    expect(getEffectiveStickyRoundRobinLimit({}, "claude")).toBe(3);
+  });
+
+  it("enforces maxUses on getStickyConnection and resets useCount on account switch", () => {
+    bindConversationConnection(FP, "conn-A"); // use 1
+    expect(getStickyBindingInfo(FP)?.useCount).toBe(1);
+    // maxUses=1 immediately rotates (use 1 >= 1)
+    expect(getStickyConnection(FP, { maxUses: 1 })).toBeNull();
+
+    // maxUses=3 keeps pinned for 3 uses, then rotates on the 4th check
+    bindConversationConnection(FP, "conn-A"); // use 1
+    expect(getStickyConnection(FP, { maxUses: 3 })).toBe("conn-A");
+    bindConversationConnection(FP, "conn-A"); // use 2
+    expect(getStickyConnection(FP, { maxUses: 3 })).toBe("conn-A");
+    bindConversationConnection(FP, "conn-A"); // use 3
+    expect(getStickyConnection(FP, { maxUses: 3 })).toBeNull();
+
+    // Switching to conn-B resets useCount to 1
+    bindConversationConnection(FP, "conn-B");
+    expect(getStickyBindingInfo(FP)).toMatchObject({ connectionId: "conn-B", useCount: 1 });
+    // maxUses=0 keeps pinned indefinitely
+    for (let i = 0; i < 10; i++) {
+      expect(getStickyConnection(FP, { maxUses: 0 })).toBe("conn-B");
+      bindConversationConnection(FP, "conn-B");
+    }
+    expect(getStickyConnection(FP, { maxUses: 0 })).toBe("conn-B");
+  });
+});
+
+describe("session/fingerprint derivation precedes compressWithPxpipe (P2 regression)", () => {
+  it("chatCore derives userSessionId before compressWithPxpipe mutates translatedBody", () => {
+    const src = readFileSync("open-sse/handlers/chatCore.js", "utf8");
+    const deriveIdx = src.indexOf("deriveUserSessionId(translatedBody");
+    const pxpipeIdx = src.indexOf("compressWithPxpipe(translatedBody");
+    expect(deriveIdx).toBeGreaterThan(-1);
+    expect(pxpipeIdx).toBeGreaterThan(-1);
+    expect(deriveIdx).toBeLessThan(pxpipeIdx);
+  });
+
+  it("chat.js derives conversationFingerprint before calling handleChatCore", () => {
+    const src = readFileSync("src/sse/handlers/chat.js", "utf8");
+    const fpIdx = src.indexOf("generateConversationFingerprint(body");
+    const coreIdx = src.indexOf("await handleChatCore(");
+    expect(fpIdx).toBeGreaterThan(-1);
+    expect(coreIdx).toBeGreaterThan(-1);
+    expect(fpIdx).toBeLessThan(coreIdx);
+  });
+
+  it("sessionId stays invariant across turns even when later turns are large enough for pxpipe", () => {
+    const sys = "Rule ".repeat(2000);
+    const turn1 = {
+      model: "gemini-4-neon-high",
+      request: {
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [{ role: "user", parts: [{ text: "Fix the bug in auth.js" }] }],
+      },
+    };
+    const turn2 = {
+      model: "gemini-4-neon-high",
+      request: {
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [
+          { role: "user", parts: [{ text: "Fix the bug in auth.js" }] },
+          { role: "model", parts: [{ text: "Reading auth.js..." }] },
+          { role: "user", parts: [{ text: "x".repeat(40000) }] },
+        ],
+      },
+    };
+    // Pre-pxpipe derivation matches identically across Turn 1 and Turn 2
+    expect(generateSessionId(turn1, { provider: "antigravity", connectionId: "acct-1" }))
+      .toBe(generateSessionId(turn2, { provider: "antigravity", connectionId: "acct-1" }));
+    expect(generateConversationFingerprint(turn1, { provider: "antigravity" }))
+      .toBe(generateConversationFingerprint(turn2, { provider: "antigravity" }));
   });
 });
 

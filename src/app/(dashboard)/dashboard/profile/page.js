@@ -293,7 +293,7 @@ export default function ProfilePage() {
 
   const updateStickyLimit = async (limit) => {
     const numLimit = parseInt(limit, 10);
-    if (isNaN(numLimit) || numLimit < 1) return;
+    if (isNaN(numLimit) || numLimit < 0) return;
 
     try {
       const res = await fetch("/api/settings", {
@@ -983,14 +983,14 @@ export default function ProfilePage() {
                 <div className="flex-1 min-w-0">
                   <p className="font-medium text-sm sm:text-base">Sticky Limit</p>
                   <p className="text-xs sm:text-sm text-text-muted">
-                    Calls per account before switching
+                    Calls per account before switching (0 = pin full conversation for prompt cache)
                   </p>
                 </div>
                 <Input
                   type="number"
-                  min="1"
-                  max="10"
-                  value={settings.stickyRoundRobinLimit || 3}
+                  min="0"
+                  max="100"
+                  value={settings.stickyRoundRobinLimit ?? 3}
                   onChange={(e) => updateStickyLimit(e.target.value)}
                   disabled={loading}
                   className="w-16 sm:w-20 text-center shrink-0"
@@ -1034,10 +1034,12 @@ export default function ProfilePage() {
               </div>
             )}
 
-            {/* Describe what auth.js / chat.js actually do: round-robin rotates new conversations while pinning active conversations for prompt-cache stickiness, Antigravity default (0.5.119) */}
+            {/* Describe what auth.js / chat.js actually do: round-robin enforces stickyRoundRobinLimit (0 = full-conversation pin for prompt cache while rotating new conversations, N >= 1 = rotate after N calls), Antigravity default (0.5.119) */}
             <p className="text-xs text-text-muted italic pt-2 border-t border-border/50">
               {settings.fallbackStrategy === "round-robin"
-                ? `Each account serves ${settings.stickyRoundRobinLimit || 3} new call${(settings.stickyRoundRobinLimit || 3) === 1 ? "" : "s"} in a row, then the least recently used account takes over. Active conversations stay pinned to their account until failover to keep prompt cache warm.`
+                ? ((settings.stickyRoundRobinLimit ?? 3) === 0
+                  ? "Active conversations stay pinned to their account until 15 minutes idle or failover to keep prompt cache warm; new conversations rotate 1-per-account."
+                  : `Each account serves ${settings.stickyRoundRobinLimit ?? 3} call${(settings.stickyRoundRobinLimit ?? 3) === 1 ? "" : "s"} in a row, then the least recently used account takes over. Active conversations stay pinned up to that limit before rotating.`)
                 : (settings.fallbackStrategy === "p2c"
                   ? "Picking the better Zenith score of 2 random accounts (good for load-balancing equal-tier accounts)."
                   : settings.fallbackStrategy === "random"
@@ -1045,7 +1047,7 @@ export default function ProfilePage() {
                   // 0.5.164 — health dominates; tracked quota under 30% scales it down; list position only breaks near-ties (accountSelector.js zenithScore)
                   : "Zenith scores each account on recent success rate, latency, tracked quota left and its place in the list, and picks the highest score.")
                   + " A conversation keeps the account that answered it until 15 minutes idle, so the provider's prompt cache stays warm."
-                  + " Antigravity uses Round Robin by default whatever is picked here, as does any provider with its own Round Robin switch on."}
+                  + " Antigravity uses Round Robin by default (with sticky limit 0 to keep active conversations cache-warm) whatever is picked here, as does any provider with its own Round Robin switch on."}
               {settings.comboStrategy === "round-robin"
                 ? ` Each combo model goes first for ${settings.comboStickyRoundRobinLimit || 1} call${(settings.comboStickyRoundRobinLimit || 1) === 1 ? "" : "s"} in turn`
                 : " Combos start with their first model"}

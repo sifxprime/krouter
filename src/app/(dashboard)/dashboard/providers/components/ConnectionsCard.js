@@ -332,7 +332,8 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
       if (proxyRes.ok) setProxyPools(proxyData.proxyPools || []);
       const override = (settingsData.providerStrategies || {})[providerId] || {};
       setProviderStrategy(override.fallbackStrategy || null);
-      setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
+      const defaultSticky = providerId === "antigravity" ? "0" : "1";
+      setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : defaultSticky);
     } catch (e) { console.log("ConnectionsCard fetch error:", e); }
     finally { setLoading(false); }
   }, [providerId]);
@@ -346,7 +347,10 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
       const current = data.providerStrategies || {};
       const override = {};
       if (strategy) override.fallbackStrategy = strategy;
-      if (strategy === "round-robin" && stickyLimit !== "") override.stickyRoundRobinLimit = Number(stickyLimit) || 3;
+      if (strategy === "round-robin" && stickyLimit !== "") {
+        const parsed = Number(stickyLimit);
+        override.stickyRoundRobinLimit = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 3;
+      }
       const updated = { ...current };
       if (Object.keys(override).length === 0) delete updated[providerId];
       else updated[providerId] = override;
@@ -428,16 +432,18 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
               checked={providerStrategy === "round-robin"}
               onChange={(enabled) => {
                 const strategy = enabled ? "round-robin" : null;
+                const defaultSticky = providerId === "antigravity" ? "0" : "1";
                 setProviderStrategy(strategy);
-                if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
-                saveStrategy(strategy, enabled ? (providerStickyLimit || "1") : providerStickyLimit);
+                if (enabled && providerStickyLimit === "") setProviderStickyLimit(defaultSticky);
+                saveStrategy(strategy, enabled ? (providerStickyLimit !== "" ? providerStickyLimit : defaultSticky) : providerStickyLimit);
               }}
             />
             {providerStrategy === "round-robin" && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-text-muted">Sticky:</span>
                 <input
-                  type="number" min={1} value={providerStickyLimit}
+                  type="number" min={0} value={providerStickyLimit}
+                  title="0 = pin full conversation for prompt cache; >=1 = rotate after N calls"
                   onChange={(e) => { setProviderStickyLimit(e.target.value); saveStrategy("round-robin", e.target.value); }}
                   className="w-16 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
                 />
