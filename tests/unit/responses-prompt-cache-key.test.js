@@ -259,4 +259,47 @@ describe("Pipeline integration and non-OpenAI safety", () => {
     });
     expect(headers[OPENCODE_GO_SESSION_HEADER]).toBe(expected);
   });
+
+  it("OpenCodeExecutor.prepareRequestCredentials preserves prompt_cache_key session affinity from clientBody when translated body lacks it", () => {
+    const exec = new OpenCodeExecutor();
+    const clientBodyA = responsesInput({ prompt_cache_key: "oc-client-thread-a" });
+    const clientBodyB = responsesInput({ prompt_cache_key: "oc-client-thread-b" });
+    const translatedA = openaiResponsesToOpenAIRequest("muse-spark-1.2-contributor-free", clientBodyA, true);
+    const translatedB = openaiResponsesToOpenAIRequest("muse-spark-1.2-contributor-free", clientBodyB, true);
+    expect(translatedA).not.toHaveProperty("prompt_cache_key");
+    expect(translatedB).not.toHaveProperty("prompt_cache_key");
+
+    const credsA = exec.prepareRequestCredentials({
+      body: translatedA,
+      clientBody: clientBodyA,
+      credentials: { connectionId: "conn-1" },
+      clientTool: "codex",
+    });
+    const credsADirect = exec.prepareRequestCredentials({
+      body: clientBodyA,
+      credentials: { connectionId: "conn-1" },
+      clientTool: "codex",
+    });
+    const credsB = exec.prepareRequestCredentials({
+      body: translatedB,
+      clientBody: clientBodyB,
+      credentials: { connectionId: "conn-1" },
+      clientTool: "codex",
+    });
+    const credsFallback = exec.prepareRequestCredentials({
+      body: translatedA,
+      credentials: { connectionId: "conn-1" },
+      clientTool: "codex",
+    });
+
+    const headersA = exec.buildHeaders(credsA, true);
+    const headersADirect = exec.buildHeaders(credsADirect, true);
+    const headersB = exec.buildHeaders(credsB, true);
+    const headersFallback = exec.buildHeaders(credsFallback, true);
+
+    expect(headersA["x-opencode-session"]).toBe(headersADirect["x-opencode-session"]);
+    expect(headersA["x-session-affinity"]).toBe(headersADirect["x-session-affinity"]);
+    expect(headersA["x-opencode-session"]).not.toBe(headersB["x-opencode-session"]);
+    expect(headersA["x-opencode-session"]).not.toBe(headersFallback["x-opencode-session"]);
+  });
 });

@@ -220,9 +220,9 @@ export class OpenCodeExecutor extends BaseExecutor {
 
   // Returns a copy; the caller's credentials object is shared across concurrent
   // requests and is never written.
-  prepareRequestCredentials({ body, credentials, clientTool } = {}) {
+  prepareRequestCredentials({ body, credentials, clientTool, clientBody } = {}) {
     const source = credentials || {};
-    return { ...source, [SESSION_FIELD]: resolveOpencodeSession(body, source, clientTool) };
+    return { ...source, [SESSION_FIELD]: resolveOpencodeSession(clientBody || body, source, clientTool) };
   }
 
   // chatCore asks before translating, so the body shape matches the endpoint.
