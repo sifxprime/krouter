@@ -34,7 +34,8 @@ export function extractUsageFromResponse(responseBody) {
       completion_tokens: responseBody.usage.output_tokens || 0,
       cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.input_tokens_details?.cached_tokens,
       cache_read_input_tokens: responseBody.usage.cache_read_input_tokens,
-      cache_creation_input_tokens: responseBody.usage.cache_creation_input_tokens
+      cache_creation_input_tokens: responseBody.usage.cache_creation_input_tokens,
+      reasoning_tokens: responseBody.usage.reasoning_tokens ?? responseBody.usage.output_tokens_details?.reasoning_tokens
     };
   }
 
@@ -43,8 +44,8 @@ export function extractUsageFromResponse(responseBody) {
     return {
       prompt_tokens: responseBody.usage.prompt_tokens || 0,
       completion_tokens: responseBody.usage.completion_tokens || 0,
-      cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.prompt_tokens_details?.cached_tokens,
-      reasoning_tokens: responseBody.usage.completion_tokens_details?.reasoning_tokens
+      cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.prompt_tokens_details?.cached_tokens ?? responseBody.usage.prompt_cache_hit_tokens,
+      reasoning_tokens: responseBody.usage.reasoning_tokens ?? responseBody.usage.completion_tokens_details?.reasoning_tokens
     };
   }
 
@@ -106,25 +107,50 @@ export function buildRequestDetail(base, overrides = {}) {
   };
 }
 
+function toPositiveTokenCount(value) {
+  if (value === undefined || value === null) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
 export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, tool = null, label = "USAGE" }) {
   if (!tokens || typeof tokens !== "object") return;
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
   const outTokens = tokens.output_tokens ?? tokens.completion_tokens ?? 0;
 
-  if (inTokens === 0 && outTokens === 0) return;
+  const cachedTokens =
+    toPositiveTokenCount(tokens.cached_tokens) ??
+    toPositiveTokenCount(tokens.prompt_tokens_details?.cached_tokens) ??
+    toPositiveTokenCount(tokens.input_tokens_details?.cached_tokens) ??
+    toPositiveTokenCount(tokens.prompt_cache_hit_tokens);
+  const cacheReadInputTokens = toPositiveTokenCount(tokens.cache_read_input_tokens);
+  const cacheCreationInputTokens = toPositiveTokenCount(tokens.cache_creation_input_tokens);
+  const reasoningTokens =
+    toPositiveTokenCount(tokens.reasoning_tokens) ??
+    toPositiveTokenCount(tokens.completion_tokens_details?.reasoning_tokens) ??
+    toPositiveTokenCount(tokens.output_tokens_details?.reasoning_tokens);
+
+  if (inTokens === 0 && outTokens === 0 && !cachedTokens && !cacheReadInputTokens && !cacheCreationInputTokens && !reasoningTokens) return;
 
   const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const accountSuffix = connectionId ? ` | account=${connectionId.slice(0, 8)}...` : "";
   console.log(`${COLORS.green}[${time}] 📊 [${label}] ${provider.toUpperCase()} | in=${inTokens} | out=${outTokens}${accountSuffix}${COLORS.reset}`);
 
-  // Normalize to OpenAI token shape for storage
+  // Normalize to OpenAI token shape for storage while preserving cache & reasoning metrics.
+  // Keep cached_tokens (OpenAI/Gemini/Ollama/Responses) and cache_read_input_tokens (Claude)
+  // distinct so callers never duplicate one into the other; calculateCost reads
+  // `cached_tokens || cache_read_input_tokens` so both are honored without double-counting.
   const normalized = {
     prompt_tokens: tokens.prompt_tokens ?? tokens.input_tokens ?? 0,
     completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
   };
+  if (cachedTokens !== undefined) normalized.cached_tokens = cachedTokens;
+  if (cacheReadInputTokens !== undefined) normalized.cache_read_input_tokens = cacheReadInputTokens;
+  if (cacheCreationInputTokens !== undefined) normalized.cache_creation_input_tokens = cacheCreationInputTokens;
+  if (reasoningTokens !== undefined) normalized.reasoning_tokens = reasoningTokens;
 
-  saveRequestUsage({
+  return saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
     tokens: normalized,
